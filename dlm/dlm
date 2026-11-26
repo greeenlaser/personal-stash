@@ -52,27 +52,19 @@ fi
 #
 
 (
-    if command -v pacman >/dev/null 2>&1; then
-        installed=$(yt-dlp --version 2>/dev/null)
-        latest=$(pacman -Si yt-dlp 2>/dev/null | sed -n 's/^Version *: *//p')
-        hint="sudo pacman -Syu yt-dlp"
-    elif command -v apt-get >/dev/null 2>&1; then
-        installed=$(apt-cache policy yt-dlp 2>/dev/null \
-                    | sed -n 's/^ *Installed: *//p')
-        latest=$(apt-cache policy yt-dlp 2>/dev/null \
-                 | sed -n 's/^ *Candidate: *//p')
-        hint="sudo apt-get install --only-upgrade yt-dlp"
-    fi
+    installed=$(yt-dlp --version 2>/dev/null)
+    latest=$(curl -fsSL --max-time 5 \
+        https://api.github.com/repos/yt-dlp/yt-dlp/releases/latest 2>/dev/null \
+        | sed -n 's/.*"tag_name"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p')
 
-    # Nothing to compare (unknown pkg manager / yt-dlp not packaged here).
-    if [ -z "$installed" ] || [ -z "$latest" ] || [ "$latest" = "(none)" ]; then
-        echo "dlm: [WARN] yt-dlp update check skipped (no pacman/apt info)" >&2
+    if [ -z "$installed" ] || [ -z "$latest" ]; then
+        echo "dlm: [WARN] yt-dlp update check failed" >&2
     elif [ "$installed" = "$latest" ]; then
         echo "dlm: [INFO] yt-dlp $installed is up to date" >&2
     else
-        echo "dlm: [INFO] yt-dlp $installed -> $latest available (update: $hint)" >&2
+        echo "dlm: [INFO] yt-dlp installed: $installed, latest: $latest" >&2
     fi
-) 2>/dev/null &
+) &
 
 #
 # Parse help
