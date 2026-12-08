@@ -1,0 +1,519 @@
+#!/usr/bin/env bash
+
+set -euo pipefail
+
+# ============================================================
+# Configuration
+# ============================================================
+
+paths=()
+videos=()
+
+declare -A registered_videos
+
+quality="balanced"
+
+input=""
+output=""
+
+preset=""
+crf=0
+
+encoder="libx264"
+audio="copy"
+options=()
+
+video_extensions=(
+    mp4 mkv mov avi m4v webm
+    mpeg mpg ts mts m2ts wmv flv
+)
+
+# ============================================================
+# Utilities
+# ============================================================
+
+# Print an error message and terminate the script.
+die()
+{
+    printf 'Error: %s\n' "$*" >&2
+    exit 1
+}
+
+# Display available command-line arguments.
+show_help()
+{
+    echo "Usage: vc [options]"
+    echo ""
+    echo "Options:"
+    echo "  --p <paths...>   Video files, directories or glob patterns"
+    echo "  --q <quality>    speed, size, balanced"
+    echo "  --help, -h       Show this help message"
+    echo ""
+    echo "Directories are scanned recursively."
+    echo "Without paths, the latest modified video"
+    echo "in the current directory is selected."
+    echo ""
+    echo "Default quality: balanced"
+    echo ""
+    echo "Examples:"
+    echo "  vc"
+    echo "  vc --q speed"
+    echo "  vc --p video.mp4"
+    echo "  vc --p *.mp4"
+    echo "  vc --p ** --q quality"
+}
+
+# Check all required external commands.
+check_dependencies()
+{
+    local dependencies=(
+        ffmpeg
+        realpath
+        find
+        stat
+        numfmt
+        awk
+    )
+
+    local dependency
+    local missing=()
+
+    for dependency in "${dependencies[@]}"; do
+        if ! command -v "$dependency" >/dev/null 2>&1; then
+            missing+=("$dependency")
+        fi
+    done
+
+    # Report all missing dependencies at once.
+    if (( ${#missing[@]} > 0 )); then
+        echo "Missing required dependencies:" >&2
+
+        for dependency in "${missing[@]}"; do
+            echo "  - $dependency" >&2
+        done
+
+        exit 1
+    fi
+}
+
+# Check whether FFmpeg supports the selected encoders.
+check_encoders()
+{
+    local encoders
+
+    encoders="$(ffmpeg -hide_banner -encoders 2>/dev/null)" \
+        || die "Failed to retrieve FFmpeg encoders"
+
+    if ! awk -v name="$encoder" \
+        '$2 == name { found = 1 } END { exit !found }' \
+        <<< "$encoders"; then
+        die "FFmpeg does not support the $encoder encoder"
+    fi
+
+    # Audio copying does not require an encoder.
+    if [[ "$audio" != "copy" ]]; then
+        if ! awk -v name="$audio" \
+            '$2 == name { found = 1 } END { exit !found }' \
+            <<< "$encoders"; then
+            die "FFmpeg does not support the $audio encoder"
+        fi
+    fi
+}
+
+# ============================================================
+# Argument parsing
+# ============================================================
+
+parse_arguments()
+{
+    while (( $# )); do
+        case "$1" in
+            --p)
+                shift
+
+                (( $# > 0 )) \
+                    || die "--p requires at least one path"
+
+                [[ "$1" != -* ]] \
+                    || die "--p requires at least one path"
+
+                # Collect all paths until the next option.
+                # Shell-expanded glob patterns are handled here.
+                while (( $# )) && [[ "$1" != -* ]]; do
+                    paths+=("$1")
+                    shift
+                done
+                ;;
+
+            --q)
+                (( $# >= 2 )) \
+                    || die "--q requires a preset"
+
+                quality="$2"
+                shift 2
+                ;;
+
+            --help|-h)
+                show_help
+                exit 0
+                ;;
+
+            -*)
+                die "Unknown argument: $1"
+                ;;
+
+            *)
+                die "Missing --p before path: $1"
+                ;;
+        esac
+    done
+}
+
+# ============================================================
+# Compression settings
+# ============================================================
+
+# Configure H.264 encoding speed and compression strength.
+set_quality()
+{
+    case "$quality" in
+        speed)
+            preset="ultrafast"
+            crf=23
+            ;;
+
+        balanced)
+            preset="fast"
+            crf=23
+            ;;
+
+        size)
+            preset="veryslow"
+            crf=34
+            ;;
+
+        *)
+            die "Invalid quality preset: $quality"
+            ;;
+    esac
+}
+
+# Select the encoder based on the input video format.
+configure_encoder()
+{
+    local ext="${input##*.}"
+
+    encoder="libx264"
+    audio="copy"
+
+    # WebM uses VP9 and Opus instead of H.264.
+    if [[ "${ext,,}" == "webm" ]]; then
+        encoder="libvpx-vp9"
+        audio="libopus"
+
+        case "$quality" in
+            speed)
+                options=(
+                    -deadline realtime
+                    -cpu-used 8
+                    -crf 30
+                    -b:v 0
+                )
+                ;;
+
+            balanced)
+                options=(
+                    -deadline good
+                    -cpu-used 3
+                    -crf 30
+                    -b:v 0
+                )
+                ;;
+
+            size)
+                options=(
+                    -deadline good
+                    -cpu-used 0
+                    -crf 42
+                    -b:v 0
+                )
+                ;;
+        esac
+    else
+        options=(
+            -preset "$preset"
+            -crf "$crf"
+        )
+    fi
+}
+
+# ============================================================
+# Video detection
+# ============================================================
+
+# Check whether a file has a supported video extension.
+is_video()
+{
+    local file="$1"
+    local ext="${file##*.}"
+    local supported
+
+    for supported in "${video_extensions[@]}"; do
+        if [[ "${ext,,}" == "$supported" ]]; then
+            return 0
+        fi
+    done
+
+    return 1
+}
+
+# Detect previously compressed videos.
+is_compressed()
+{
+    local stem="${1%.*}"
+
+    [[ "$stem" == *_compressed ]] \
+        || [[ "$stem" == *_compressed_[0-9]* ]]
+}
+
+# Register a video using its absolute path.
+# Prevent duplicate processing from overlapping glob patterns
+# and directory scans.
+register_video()
+{
+    local file
+
+    file="$(realpath -- "$1")"
+
+    if [[ -n "${registered_videos[$file]:-}" ]]; then
+        return 0
+    fi
+
+    registered_videos["$file"]=1
+    videos+=("$file")
+}
+
+# ============================================================
+# File discovery
+# ============================================================
+
+# Recursively discover uncompressed videos in a directory.
+scan_directory()
+{
+    local directory="$1"
+    local file
+
+    printf 'Scanning: %s\n' "$directory"
+
+    while IFS= read -r -d '' file; do
+        is_video "$file" || continue
+        is_compressed "$file" && continue
+
+        register_video "$file"
+
+    done < <(find "$directory" -type f -print0)
+}
+
+# Find the latest modified video in the current directory,
+# including previously compressed videos.
+find_latest_video()
+{
+    local latest=""
+    local file
+
+    while IFS= read -r -d '' file; do
+        is_video "$file" || continue
+
+        if [[ -z "$latest" || "$file" -nt "$latest" ]]; then
+            latest="$file"
+        fi
+
+    done < <(find . -maxdepth 1 -type f -print0)
+
+    [[ -n "$latest" ]] \
+        || die "No input video found in the current directory"
+
+    register_video "$latest"
+}
+
+# Resolve all specified files and directories before compression.
+collect_videos()
+{
+    local path
+
+    # Automatically select the latest video if no paths
+    # were provided through --p.
+    if (( ${#paths[@]} == 0 )); then
+        find_latest_video
+        return
+    fi
+
+    for path in "${paths[@]}"; do
+        [[ -e "$path" ]] \
+            || die "Path does not exist: $path"
+
+        path="$(realpath -- "$path")"
+
+        if [[ -d "$path" ]]; then
+            scan_directory "$path"
+
+        elif [[ -f "$path" ]]; then
+            # Ignore unrelated files and previously compressed
+            # videos that may have been matched by glob patterns.
+            is_video "$path" || continue
+            is_compressed "$path" && continue
+
+            register_video "$path"
+
+        else
+            die "Unsupported path: $path"
+        fi
+    done
+
+    (( ${#videos[@]} > 0 )) \
+        || die "No input videos found"
+}
+
+# ============================================================
+# Output handling
+# ============================================================
+
+# Preserve the original directory, filename and extension.
+# Append a numeric suffix if the output already exists.
+resolve_output()
+{
+    local stem="${input%.*}"
+    local ext="${input##*.}"
+    local index=2
+
+    output="${stem}_compressed.${ext}"
+
+    while [[ -e "$output" ]]; do
+        output="${stem}_compressed_${index}.${ext}"
+        ((index += 1))
+    done
+}
+
+# ============================================================
+# Video compression
+# ============================================================
+
+# Compress the video while preserving its original resolution
+# and frame rate. Copy audio whenever the format permits it.
+compress_video()
+{
+    ffmpeg \
+        -hide_banner \
+        -nostdin \
+        -n \
+        -i "$input" \
+        -map 0:v:0 \
+        -map '0:a?' \
+        -c:v "$encoder" \
+        "${options[@]}" \
+        -c:a "$audio" \
+        "$output"
+}
+
+# ============================================================
+# Compression statistics
+# ============================================================
+
+# Compare the original and compressed file sizes.
+print_statistics()
+{
+    local before
+    local after
+
+    before=$(stat -c %s -- "$input")
+    after=$(stat -c %s -- "$output")
+
+    echo ""
+    echo "Compression complete!"
+
+    printf 'Original:   %s\n' \
+        "$(numfmt --to=iec-i --suffix=B "$before")"
+
+    printf 'Compressed: %s\n' \
+        "$(numfmt --to=iec-i --suffix=B "$after")"
+
+    if (( before > 0 )); then
+        awk -v a="$before" -v b="$after" \
+            'BEGIN {
+                printf "Size reduction: %.1f%%\n", 100 * (1 - b / a)
+            }'
+    fi
+}
+
+# ============================================================
+# Batch processing
+# ============================================================
+
+# Compress all registered videos sequentially.
+# FFmpeg automatically manages multithreaded encoding.
+process_videos()
+{
+    local total="${#videos[@]}"
+    local current=0
+    local succeeded=0
+    local failed=0
+
+    for input in "${videos[@]}"; do
+        ((current += 1))
+
+        resolve_output
+        configure_encoder
+        check_encoders
+
+        echo ""
+        echo "============================================================"
+        printf 'Processing video %d/%d\n' "$current" "$total"
+        echo "============================================================"
+
+        printf 'Input:   %s\n' "$input"
+        printf 'Output:  %s\n' "$output"
+        printf 'Quality: %s\n\n' "$quality"
+
+        # Continue processing remaining videos if encoding fails.
+        if compress_video; then
+            print_statistics
+            ((succeeded += 1))
+        else
+            printf 'Compression failed: %s\n' "$input" >&2
+            ((failed += 1))
+        fi
+    done
+
+    echo ""
+    echo "============================================================"
+    echo "Batch complete"
+    echo "============================================================"
+
+    printf 'Total:      %d\n' "$total"
+    printf 'Successful: %d\n' "$succeeded"
+    printf 'Failed:     %d\n' "$failed"
+
+    # Return a nonzero exit code if any compression failed.
+    if (( failed > 0 )); then
+        return 1
+    fi
+}
+
+# ============================================================
+# Entry point
+# ============================================================
+
+main()
+{
+    parse_arguments "$@"
+
+    check_dependencies
+    set_quality
+    collect_videos
+
+    printf 'Found %d video(s)\n' "${#videos[@]}"
+
+    process_videos
+}
+
+main "$@"
