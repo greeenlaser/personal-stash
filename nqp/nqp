@@ -1,0 +1,18 @@
+#!/bin/bash
+
+#catch errors
+set -euo pipefail
+
+#check if discord exists
+if [ -e /usr/bin/discord ]; then
+    echo "Discord exists!"
+else
+    echo "Discord not found!"
+    exit 1
+fi
+
+#run the batch
+desktop-file-edit --set-key Exec --set-value "/usr/bin/discord discord://-/channels/@me" /usr/share/applications/discord.desktop
+
+#success!
+echo "Successfully patched Discord!"
