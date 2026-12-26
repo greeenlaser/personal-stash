@@ -1,0 +1,76 @@
+#!/usr/bin/env bash
+
+count=0
+failed=0
+skipped=0
+
+while IFS= read -r -d '' gitdir; do
+    repo="$(dirname "$gitdir")"
+
+    echo "=== $repo ==="
+
+    (
+        cd "$repo" || exit 1
+
+        original=$(git symbolic-ref --quiet --short HEAD) || {
+            echo "    [SKIP] Detached HEAD"
+            exit 2
+        }
+
+        # Fetch all remote branches
+        git fetch --all --prune || exit 1
+
+        # Clear unresolved conflicts and tracked local changes
+        git reset --hard HEAD || exit 1
+
+        # Clear all stashes
+        git stash clear || exit 1
+
+        result=0
+
+        while IFS= read -r branch; do
+            upstream=$(git rev-parse \
+                --abbrev-ref --symbolic-full-name \
+                "$branch@{upstream}" 2>/dev/null)
+
+            if [ -z "$upstream" ]; then
+                echo "    [SKIP] $branch (no upstream)"
+                continue
+            fi
+
+            if git switch --quiet "$branch" &&
+               git reset --hard "$upstream"; then
+                echo "    [RESET] $branch -> $upstream"
+            else
+                echo "    [ERROR] $branch"
+                result=1
+            fi
+        done < <(
+            git for-each-ref \
+                --format='%(refname:short)' refs/heads/
+        )
+
+        # Restore the original branch
+        if git switch --quiet "$original"; then
+            echo "    [RESTORED] $original"
+        else
+            echo "    [ERROR] Failed to restore $original"
+            result=1
+        fi
+
+        exit "$result"
+    )
+
+    case $? in
+        0) count=$((count + 1)) ;;
+        2) skipped=$((skipped + 1)) ;;
+        *) failed=$((failed + 1)) ;;
+    esac
+
+done < <(find . -name .git -print0 -prune)
+
+echo
+echo "=== Summary ==="
+echo "Repositories processed: $count"
+echo "Repositories failed:    $failed"
+echo "Repositories skipped:   $skipped"
