@@ -1,268 +1,620 @@
-#!/usr/bin/env python3
+#!/bin/sh
+""":"
+script="$0"
+case "$script" in
+    */*) ;;
+    *) script="$(command -v "$script")" ;;
+esac
+exec python -u "$script" "$@"
+":"""
+"""Cross-platform debugger discovery and DAP initialization diagnostics."""
 
+import json
+import os
 import platform
+import queue
 import shutil
+import stat
 import subprocess
 import sys
-import os
-
-from pathlib import Path
+import threading
+import time
 from functools import partial
-from importlib.metadata import version, PackageNotFoundError
+from pathlib import Path
 
-
-# Always print output immediately.
 print = partial(print, flush=True)
 
-
-def section(name):
-    print(f"\n=== {name} ===")
-
-
-def check_commands(names):
-    for name in names:
-        path = shutil.which(name)
-        print(f"{name:<22} {path or 'NOT FOUND'}")
-
-
-def run_command(args):
-    if not shutil.which(args[0]):
-        return
-
-    print(f"\nRunning: {' '.join(args)}")
-
-    try:
-        subprocess.run(args, check=False)
-    except OSError as error:
-        print(f"Failed to execute {args[0]}: {error}")
-
-
-def check_python():
-    section("Python debugger modules")
-
-    print(f"{'Python version':<22} {platform.python_version()}")
-    print(f"{'Python executable':<22} {sys.executable}")
-
-    import pdb
-
-    print(f"{'pdb':<22} {pdb.__file__}")
-
-    print("Checking debugpy...")
-
-    try:
-        import debugpy
-
-        print(f"{'debugpy':<22} {debugpy.__version__}")
-        print(f"{'debugpy path':<22} {debugpy.__file__}")
-    except ImportError:
-        print(f"{'debugpy':<22} NOT FOUND")
-
-    print("Checking PyInstaller...")
-
-    try:
-        print(f"{'PyInstaller':<22} {version('pyinstaller')}")
-    except PackageNotFoundError:
-        print(f"{'PyInstaller':<22} NOT FOUND")
+WINDOWS = platform.system() == "Windows"
+LINUX = platform.system() == "Linux"
+PROBE_TIMEOUT = 10
+PACKAGE_TIMEOUT = 60
+MAX_MESSAGE = 16 * 1024 * 1024
+CAPABILITIES = (
+    "supportsConfigurationDoneRequest",
+    "supportsConditionalBreakpoints",
+    "supportsFunctionBreakpoints",
+    "supportsHitConditionalBreakpoints",
+    "supportsSetVariable",
+    "supportsEvaluateForHovers",
+    "supportsReadMemoryRequest",
+    "supportsWriteMemoryRequest",
+    "supportsDisassembleRequest",
+    "supportsInstructionBreakpoints",
+    "supportsDataBreakpoints",
+    "supportsRestartRequest",
+    "supportsStepBack",
+)
 
 
-def check_versions():
-    section("Debugger versions")
+def heading(title):
+    print(f"\n=== {title} ===")
 
-    for name in ("gdb", "lldb"):
-        path = shutil.which(name)
 
+def row(name, value):
+    print(f"{name:<22} {value}")
+
+
+def key(path):
+    return os.path.normcase(os.path.abspath(os.path.realpath(path)))
+
+
+def unique_paths(paths):
+    seen = set()
+    for path in paths:
         if not path:
-            print(f"{name:<22} NOT FOUND")
             continue
+        path = Path(path).expanduser()
+        identity = key(path)
+        if identity not in seen:
+            seen.add(identity)
+            yield path
 
-        print(f"Checking {name} version...")
 
+def run(command, timeout=PROBE_TIMEOUT, env=None):
+    try:
+        process = subprocess.run(
+            [str(part) for part in command],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            env=env,
+            timeout=timeout,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            stdin=subprocess.DEVNULL,
+        )
+        return process.returncode, process.stdout, process.stderr
+    except subprocess.TimeoutExpired as exc:
+        def decode(data):
+            return data.decode("utf-8", "replace") if isinstance(data, bytes) else data or ""
+        return None, decode(exc.stdout), decode(exc.stderr) + "\nTimed out"
+    except OSError as exc:
+        return None, "", str(exc)
+
+
+def directory_glob(root, pattern):
+    try:
+        return list(root.glob(pattern))
+    except OSError:
+        return []
+
+
+def search_directories():
+    home = Path.home()
+    directories = [Path(sys.executable).parent, Path(sys.executable).parent / "Scripts"]
+    if LINUX:
+        directories += [
+            Path("/usr/bin"), Path("/usr/local/bin"), Path("/bin"),
+            home / ".local/bin", home / ".cargo/bin",
+        ]
+    elif WINDOWS:
+        system = Path(os.environ.get("SystemDrive", "C:") + "\\")
+        local = Path(os.environ.get("LOCALAPPDATA", str(home / "AppData/Local")))
+        pf = Path(os.environ.get("ProgramFiles", str(system / "Program Files")))
+        pf86 = Path(os.environ.get("ProgramFiles(x86)", str(system / "Program Files (x86)")))
+        directories += [
+            system / name / "bin" for name in ("clang", "LLVM", "mingw64", "winlibs")
+        ]
+        directories += [system / "winlibs/mingw64/bin"]
+        directories += [
+            system / "msys64" / name / "bin"
+            for name in ("ucrt64", "mingw64", "clang64", "mingw32", "usr")
+        ]
+        for root in (pf, pf86):
+            directories += [
+                root / "LLVM/bin", root / "WinDbg", root / "Windows Kits/10/Debuggers/x64",
+                root / "Windows Kits/8.1/Debuggers/x64",
+            ]
+            vs = root / "Microsoft Visual Studio"
+            directories += directory_glob(vs, "*/*/VC/Tools/MSVC/*/bin/Hostx64/x64")
+            directories += directory_glob(vs, "*/*/Common7/IDE")
+            directories += directory_glob(vs, "*/*/Common7/IDE/CommonExtensions/Microsoft/Debugger")
+        directories += [
+            local / "Microsoft/WindowsApps", local / "Microsoft/WinGet/Links",
+            local / "Programs/LLVM/bin", home / ".cargo/bin",
+        ]
+        directories += directory_glob(local / "Programs/Python", "Python*/")
+        directories += directory_glob(local / "Programs/Python", "Python*/Scripts")
+        packages = local / "Microsoft/WinGet/Packages"
+        for root in directory_glob(packages, "*"):
+            if not any(token in root.name.lower() for token in ("winlibs", "llvm", "mingw", "windbg", "msys2", "rust")):
+                continue
+            directories += [root, root / "bin", root / "mingw64/bin", root / "ucrt64/bin", root / "clang64/bin"]
+            directories += directory_glob(root, "*/bin")
+    directories += directory_glob(home / ".rustup/toolchains", "*/bin")
+    for compiler in ("clang", "clang++", "gcc", "g++", "cl", "rustc", "zig"):
+        found = shutil.which(compiler)
+        if found:
+            directories.append(Path(found).parent)
+    existing = []
+    for directory in unique_paths(directories):
         try:
-            result = subprocess.run(
-                [path, "--version"],
-                capture_output=True,
-                text=True,
-                timeout=10
-            )
+            if directory.is_dir():
+                existing.append(directory)
+        except OSError:
+            continue
+    return existing
 
-            lines = result.stdout.strip().splitlines()
 
-            if lines:
-                print(f"{name:<22} {lines[0]}")
+def is_executable_candidate(path):
+    try:
+        path = Path(path)
+        if WINDOWS:
+            # App execution aliases are reparse points, not installations.
+            info = path.lstat()
+            if getattr(info, "st_reparse_tag", 0) == 0x8000001B:
+                return False
+            local = os.environ.get("LOCALAPPDATA")
+            if local and key(path.parent) == key(Path(local) / "Microsoft/WindowsApps"):
+                return False
+        info = path.stat()
+        return (stat.S_ISREG(info.st_mode) and info.st_size > 0
+                and (WINDOWS or os.access(path, os.X_OK)))
+    except OSError:
+        return False
+
+
+def find_commands(name, extra):
+    candidates = []
+    first = shutil.which(name)
+    if first and is_executable_candidate(first):
+        candidates.append(first)
+    path_dirs = [part for part in os.environ.get("PATH", "").split(os.pathsep) if part]
+    if WINDOWS:
+        extensions = ["", ".exe", ".cmd", ".bat", ".com"]
+    else:
+        extensions = [""]
+    for directory in unique_paths([*path_dirs, *extra]):
+        for extension in extensions:
+            candidate = directory / (name + extension)
+            if is_executable_candidate(candidate):
+                candidates.append(candidate)
+    return list(unique_paths(candidates))
+
+
+def inventory(names, directories):
+    result = {}
+    for name in names:
+        paths = find_commands(name, directories)
+        result[name] = paths
+        row(name, str(paths[0]) if paths else "NOT FOUND")
+        for path in paths[1:]:
+            row("", str(path))
+    return result
+
+
+def versions(found):
+    if not any(found.get(name) for name in ("gdb", "gdb-multiarch", "lldb")):
+        return
+    heading("Debugger versions")
+    for name in ("gdb", "gdb-multiarch", "lldb"):
+        for path in found.get(name, []):
+            print(f"Checking {name}: {path}")
+            code, out, err = run([path, "--version"])
+            if code == 0 and out.strip():
+                row(name, out.strip().splitlines()[0])
             else:
-                print(f"{name:<22} VERSION UNAVAILABLE")
-
-        except subprocess.TimeoutExpired:
-            print(f"{name:<22} VERSION CHECK TIMED OUT")
-        except OSError as error:
-            print(f"{name:<22} VERSION CHECK FAILED: {error}")
+                row(name, f"VERSION CHECK FAILED ({code})")
+                if (err or out).strip():
+                    print((err or out).strip())
 
 
-def check_linux():
-    section("Installed debuggers")
+def python_modules():
+    heading("Python debugger modules")
+    row("Python version", platform.python_version())
+    row("Python executable", sys.executable)
+    statuses = {}
+    for module in ("pdb", "debugpy", "PyInstaller"):
+        print(f"Checking {module}...")
+        snippet = (
+            "import importlib, json; m=importlib.import_module(" + repr(module) + "); "
+            "print(json.dumps({'version':str(getattr(m,'__version__','')), "
+            "'path':str(getattr(m,'__file__',''))}))"
+        )
+        code, out, err = run([sys.executable, "-c", snippet])
+        if code == 0:
+            try:
+                info = json.loads(out.strip().splitlines()[-1])
+                row(module, info["version"] or info["path"] or "AVAILABLE")
+                if info["version"]:
+                    row(module + " path", info["path"])
+                statuses[module] = "FOUND"
+                continue
+            except (ValueError, IndexError, KeyError):
+                pass
+        missing = f"No module named '{module}'" in err
+        statuses[module] = "NOT FOUND" if missing else "IMPORT FAILED"
+        row(module, statuses[module])
+        if not missing and (err or out).strip():
+            print((err or out).strip())
+    return statuses
 
-    check_commands([
-        "gdb",
-        "gdb-multiarch",
-        "lldb",
-        "lldb-dap",
-        "lldb-server",
-        "rust-gdb",
-        "rust-lldb",
-        "debugpy",
-        "pdb"
+
+def windbg_packages():
+    if not WINDOWS:
+        return []
+    print("\nChecking WinDbg Appx packages...")
+    powershell = shutil.which("powershell.exe") or shutil.which("pwsh.exe")
+    if not powershell:
+        print("PowerShell unavailable; Appx discovery skipped.")
+        return []
+    code, out, err = run([
+        powershell, "-NoProfile", "-NonInteractive", "-Command",
+        "Get-AppxPackage | Where-Object { $_.Name -like '*WinDbg*' } | "
+        "Select-Object Name,Version,InstallLocation | ConvertTo-Json -Compress",
     ])
+    if code != 0:
+        print("Appx discovery failed:", err.strip() or out.strip())
+        return []
+    if not out.strip():
+        row("WinDbg Appx", "NOT FOUND")
+        return []
+    try:
+        packages = json.loads(out)
+        if isinstance(packages, dict):
+            packages = [packages]
+        for package in packages:
+            row(package["Name"], str(package.get("Version") or "FOUND"))
+            if package.get("InstallLocation"):
+                row("", package["InstallLocation"])
+        return packages
+    except (ValueError, TypeError, KeyError):
+        print("Unable to parse WinDbg Appx discovery output.")
+        return []
 
-    section("Compilers and runtimes")
 
-    check_commands([
-        "python",
-        "python3",
-        "pyinstaller",
-        "clang",
-        "clang++",
-        "gcc",
-        "g++",
-        "rustc",
-        "zig",
-        "nasm",
-        "as"
-    ])
+def get_exact(stream, size):
+    parts = []
+    remaining = size
+    while remaining:
+        part = stream.read(remaining)
+        if not part:
+            raise EOFError("Adapter closed its output mid-message")
+        parts.append(part)
+        remaining -= len(part)
+    return b"".join(parts)
 
-    check_versions()
-    check_python()
 
-    if shutil.which("pacman"):
-        section("Installed debugger packages")
+def read_messages(stream, messages):
+    try:
+        while True:
+            headers = {}
+            while True:
+                line = stream.readline(8192)
+                if not line:
+                    raise EOFError("Adapter closed its output")
+                if line in (b"\r\n", b"\n"):
+                    break
+                field, sep, value = line.partition(b":")
+                if not sep or len(line) >= 8192:
+                    raise ValueError(f"Invalid DAP header: {line[:160]!r}")
+                headers[field.strip().lower()] = value.strip()
+            length = int(headers[b"content-length"])
+            if not 0 < length <= MAX_MESSAGE:
+                raise ValueError(f"Invalid DAP content length: {length}")
+            messages.put(json.loads(get_exact(stream, length)))
+    except Exception as exc:
+        messages.put(exc)
 
-        run_command([
-            "pacman", "-Q",
-            "gdb", "lldb", "python-debugpy"
-        ])
 
-        section("Available debugger packages")
+def read_diagnostics(stream, chunks):
+    try:
+        while True:
+            data = stream.read(4096)
+            if not data:
+                break
+            chunks.append(data)
+            if len(chunks) > 32:
+                chunks.pop(0)
+    except OSError:
+        pass
 
-        run_command([
-            "pacman", "-Ss",
-            "^(gdb|lldb|python-debugpy)$"
-        ])
 
-    elif shutil.which("apt-cache"):
-        section("Available debugger packages")
+def send_request(process, seq, command, arguments):
+    payload = json.dumps({
+        "seq": seq, "type": "request", "command": command, "arguments": arguments,
+    }, separators=(",", ":")).encode("utf-8")
+    frame = f"Content-Length: {len(payload)}\r\n\r\n".encode("ascii") + payload
+    view = memoryview(frame)
+    while view:
+        count = process.stdin.write(view)
+        if not count:
+            raise OSError("Adapter closed its input")
+        view = view[count:]
 
-        run_command([
-            "apt-cache", "policy",
-            "gdb", "lldb", "python3-debugpy"
-        ])
 
-    elif shutil.which("dnf"):
-        section("Available debugger packages")
+def response(messages, seq, deadline):
+    while True:
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            raise TimeoutError("Timed out waiting for DAP response")
+        try:
+            item = messages.get(timeout=remaining)
+        except queue.Empty:
+            raise TimeoutError("Timed out waiting for DAP response") from None
+        if isinstance(item, Exception):
+            raise item
+        if isinstance(item, dict) and item.get("type") == "response" and item.get("request_seq") == seq:
+            if not item.get("success"):
+                raise RuntimeError(item.get("message") or "DAP request failed")
+            return item.get("body") or {}
 
-        run_command([
-            "dnf", "list", "--available",
-            "gdb", "lldb", "python3-debugpy"
-        ])
 
+def dap_probe(command, adapter, env=None):
+    messages = queue.Queue()
+    diagnostics = []
+    process = None
+    stderr_thread = None
+    stdout_thread = None
+    capabilities = None
+    reason = ""
+    shutdown_warning = ""
+    try:
+        process = subprocess.Popen(
+            [str(part) for part in command], stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE, bufsize=0, env=env,
+        )
+        stdout_thread = threading.Thread(target=read_messages, args=(process.stdout, messages), daemon=True)
+        stderr_thread = threading.Thread(target=read_diagnostics, args=(process.stderr, diagnostics), daemon=True)
+        stdout_thread.start()
+        stderr_thread.start()
+        send_request(process, 1, "initialize", {
+            "clientID": "dbgcheck", "clientName": "dbgcheck", "adapterID": adapter,
+            "locale": "en-US", "linesStartAt1": True, "columnsStartAt1": True,
+            "pathFormat": "path", "supportsVariableType": True, "supportsVariablePaging": True,
+            "supportsRunInTerminalRequest": False,
+        })
+        capabilities = response(messages, 1, time.monotonic() + PROBE_TIMEOUT)
+        if not isinstance(capabilities, dict):
+            raise ValueError("Invalid DAP capability response")
+        try:
+            send_request(process, 2, "disconnect", {"terminateDebuggee": False})
+            response(messages, 2, time.monotonic() + 2)
+        except (OSError, EOFError, ValueError, RuntimeError) as exc:
+            shutdown_warning = f"Disconnect: {exc}"
+    except (OSError, EOFError, ValueError, RuntimeError, KeyError) as exc:
+        reason = str(exc)
+    finally:
+        if process is not None:
+            try:
+                process.stdin.close()
+                process.wait(timeout=2)
+            except (OSError, subprocess.TimeoutExpired):
+                try:
+                    process.kill()
+                    process.wait(timeout=2)
+                except (OSError, subprocess.TimeoutExpired):
+                    pass
+                if capabilities is not None:
+                    shutdown_warning = shutdown_warning or "Adapter required forced shutdown"
+            if stderr_thread:
+                stderr_thread.join(timeout=0.5)
+            if stdout_thread:
+                stdout_thread.join(timeout=0.5)
+            # Raw streams avoid waiting for a buffered reader's internal lock.
+            for stream in (process.stdout, process.stderr):
+                try:
+                    stream.close()
+                except OSError:
+                    pass
+    return {
+        "ready": capabilities is not None and not reason,
+        "capabilities": capabilities or {},
+        "reason": reason,
+        "diagnostics": b"".join(diagnostics).decode("utf-8", "replace").strip(),
+        "shutdown_warning": shutdown_warning,
+    }
+
+
+def show_failure(result):
+    print("Reason:", result["reason"] or "Unknown adapter error")
+    if result["diagnostics"]:
+        print("Adapter diagnostics:")
+        for line in result["diagnostics"].splitlines()[-25:]:
+            print("  " + line)
+
+
+def bundled_python_homes(gdb):
+    # Only inspect this debugger's own installation, never a system Python.
+    gdb = Path(gdb)
+    roots = [gdb.parent, gdb.parent.parent]
+    resolved = gdb.resolve()
+    roots += [resolved.parent, resolved.parent.parent]
+    for root in unique_paths(roots):
+        stdlibs = directory_glob(root, "lib/python[0-9]*")
+        stdlibs += [root / "Lib"]
+        if any((lib / "encodings").is_dir() and (lib / "struct.py").is_file() for lib in stdlibs):
+            yield root
+
+
+def gdb_recovery_env(gdb, root):
+    env = os.environ.copy()
+    env["PYTHONHOME"] = str(root)
+    env.pop("PYTHONPATH", None)
+    # The debugger and its bundled runtime may be found outside PATH.
+    env["PATH"] = str(Path(gdb).parent) + os.pathsep + env.get("PATH", "")
+    return env
+
+
+def test_adapter(name, command, adapter, gdb=None):
+    print(f"\nTesting {name} DAP...")
+    print("Launching:", subprocess.list2cmdline([str(part) for part in command]))
+    result = dap_probe(command, adapter)
+    override = None
+    failure_reported = False
+    if not result["ready"] and gdb is not None and WINDOWS:
+        print("Initial GDB DAP attempt failed.")
+        show_failure(result)
+        failure_reported = True
+        for root in bundled_python_homes(gdb):
+            print(f"Validating bundled GDB Python home: {root}")
+            env = gdb_recovery_env(gdb, root)
+            code, out, err = run([
+                gdb, "-nx", "-q", "-batch", "-ex",
+                "python import sys, struct, gdb.dap; print('DBGCHECK_PYTHON_OK', sys.version.split()[0])",
+            ], env=env)
+            if code != 0 or "DBGCHECK_PYTHON_OK" not in out:
+                print("Embedded Python validation FAILED.")
+                if (err or out).strip():
+                    print((err or out).strip())
+                continue
+            print("Embedded Python validation PASSED:", out.strip())
+            print("Retrying GDB DAP with validated Python home...")
+            result = dap_probe(command, adapter, env)
+            if result["ready"]:
+                override = str(root)
+                break
+            show_failure(result)
+    if result["ready"]:
+        row(name, "DAP READY (environment override)" if override else "DAP READY")
+        for item in CAPABILITIES:
+            row("  " + item.ljust(42), "YES" if result["capabilities"].get(item) is True else "NO")
+        if result["shutdown_warning"]:
+            print("Shutdown warning:", result["shutdown_warning"])
     else:
-        section("Available debugger packages")
-        print("No supported package manager found")
+        row(name, "INSTALLED - DAP FAILED")
+        if not failure_reported:
+            show_failure(result)
+    return {"name": name, "command": command, "ready": result["ready"], "override": override}
 
 
-def check_windows():
-    section("Installed debuggers")
+def package_query(command):
+    print("\nRunning:", subprocess.list2cmdline([str(part) for part in command]))
+    code, out, err = run(command, timeout=PACKAGE_TIMEOUT)
+    if out.strip():
+        print(out.strip())
+    if err.strip():
+        print(err.strip())
+    if code not in (0, 1):
+        print("Package search did not complete successfully.")
 
-    check_commands([
-        "gdb",
-        "lldb",
-        "lldb-dap",
-        "lldb-server",
-        "rust-gdb",
-        "rust-lldb",
-        "rust-windbg",
-        "cdb",
-        "ntsd",
-        "windbg",
-        "WinDbgX",
-        "vsdbg",
-        "debugpy"
-    ])
 
-    section("Compilers and runtimes")
-
-    check_commands([
-        "python",
-        "py",
-        "pyinstaller",
-        "clang",
-        "clang++",
-        "gcc",
-        "g++",
-        "cl",
-        "rustc",
-        "zig",
-        "nasm",
-        "as",
-        "ml64"
-    ])
-
-    check_versions()
-    check_python()
-
-    section("Windows SDK debuggers")
-
-    program_files = os.environ.get(
-        "ProgramFiles(x86)",
-        r"C:\Program Files (x86)"
-    )
-
-    sdk = (
-        Path(program_files)
-        / "Windows Kits"
-        / "10"
-        / "Debuggers"
-        / "x64"
-    )
-
-    print(f"Checking directory: {sdk}")
-
-    if sdk.is_dir():
-        for exe in sorted(sdk.glob("*.exe")):
-            print(f"{exe.name:<22} {exe}")
-    else:
-        print("Windows SDK debugger directory NOT FOUND")
-
-    section("Available Winget packages")
-
-    if shutil.which("winget"):
-        for name in ("GDB", "LLVM", "WinDbg", "debugpy"):
-            run_command([
-                "winget",
-                "search",
-                name,
-                "--accept-source-agreements"
-            ])
-    else:
-        print("Winget NOT FOUND")
+def package_search(found, modules, appx):
+    gdb_missing = not (found.get("gdb") or found.get("gdb-multiarch"))
+    lldb_missing = not found.get("lldb") or not found.get("lldb-dap")
+    debugpy_missing = modules["debugpy"] == "NOT FOUND"
+    missing = []
+    if gdb_missing:
+        missing.append("gdb")
+    if lldb_missing:
+        missing.append("lldb")
+    if debugpy_missing:
+        missing.append("debugpy")
+    if WINDOWS:
+        native_missing = not appx and not any(found.get(name) for name in ("windbg", "WinDbgX"))
+        if native_missing:
+            missing.append("WinDbg")
+        winget = shutil.which("winget")
+        packages = {"gdb": "BrechtSanders.WinLibs.POSIX.UCRT", "lldb": "LLVM.LLVM", "WinDbg": "Microsoft.WinDbg"}
+        searchable = [name for name in missing if name in packages]
+        if searchable:
+            heading("Available debugger packages")
+        for name in searchable:
+            if winget:
+                package_query([winget, "search", "--id", packages[name], "--exact", "--source",
+                               "winget", "--accept-source-agreements", "--disable-interactivity"])
+            else:
+                row(name, "PACKAGE SEARCH FAILED - winget not found")
+    elif LINUX and missing:
+        heading("Available debugger packages")
+        if shutil.which("pacman"):
+            packages = ["python-debugpy" if name == "debugpy" else name for name in missing]
+            package_query(["pacman", "-Ss", "^(" + "|".join(packages) + ")$"])
+        elif shutil.which("apt-cache"):
+            packages = ["python3-debugpy" if name == "debugpy" else name for name in missing]
+            if lldb_missing:
+                packages.append("lldb-dap")
+            package_query(["apt-cache", "search", "^(%s)$" % "|".join(packages)])
+        elif shutil.which("dnf"):
+            package_query(["dnf", "list", "--available", *["python3-debugpy" if name == "debugpy" else name for name in missing]])
+        else:
+            print("No supported package manager found.")
 
 
 def main():
-    system = platform.system()
-
     print("dbgcheck")
     print("=" * 60)
-    print(f"Operating system: {system}")
-    print(f"OS version:       {platform.release()}")
-    print(f"Architecture:     {platform.machine()}")
+    row("Operating system:", platform.system())
+    row("OS version:", platform.release())
+    row("Architecture:", platform.machine())
+    if not (WINDOWS or LINUX):
+        print("Only Windows and Linux are supported.")
+        return 2
 
-    if system == "Linux":
-        check_linux()
-    elif system == "Windows":
-        check_windows()
-    else:
-        print(f"Unsupported operating system: {system}")
-        return 1
+    extra = search_directories()
 
-    print("\n=== Debugger check complete ===")
+    heading("Installed debuggers")
+    names = ["gdb", "gdb-multiarch", "lldb", "lldb-dap", "lldb-server", "rust-gdb", "rust-lldb"]
+    if WINDOWS:
+        names += ["rust-windbg", "cdb", "ntsd", "windbg", "WinDbgX"]
+    found = inventory(names, extra)
+
+    heading("Compilers and runtimes")
+    names = ["python", "py" if WINDOWS else "python3", "pyinstaller", "clang", "clang++", "gcc", "g++",
+             "rustc", "zig", "nasm", "as"]
+    if WINDOWS:
+        names += ["cl", "ml64"]
+    inventory(names, extra)
+    versions(found)
+    modules = python_modules()
+    appx = windbg_packages()
+    if found["gdb"] or found["gdb-multiarch"] or found["lldb-dap"] or modules["debugpy"] == "FOUND":
+        heading("Debug Adapter Protocol tests")
+    results = []
+    gdb_paths = list(unique_paths(found["gdb"] + found["gdb-multiarch"]))
+    for path in gdb_paths:
+        results.append(test_adapter("GDB", [path, "-nx", "-q", "--interpreter=dap"], "gdb", gdb=path))
+    for path in found["lldb-dap"]:
+        results.append(test_adapter("LLDB", [path], "lldb"))
+    if modules["debugpy"] == "FOUND":
+        results.append(test_adapter("Debugpy", [sys.executable, "-m", "debugpy.adapter"], "debugpy"))
+
+    package_search(found, modules, appx)
+    heading("Debugger summary")
+    for family, missing_status in (
+        ("GDB", "NOT FOUND"),
+        ("LLDB", "CLI FOUND - DAP NOT FOUND" if found["lldb"] else "NOT FOUND"),
+        ("Debugpy", modules["debugpy"]),
+    ):
+        family_results = [result for result in results if result["name"] == family]
+        if not family_results:
+            row(family, missing_status)
+        for result in family_results:
+            status = "DAP READY" if result["ready"] else "INSTALLED - DAP FAILED"
+            if result["override"]:
+                status += " (environment override)"
+            row(family, status)
+            if len(family_results) > 1:
+                print("  " + str(result["command"][0]))
+            if result["override"]:
+                print("  PYTHONHOME=" + result["override"])
+                print("  PYTHONPATH unset (adapter only)")
+    if WINDOWS:
+        for name in ("windbg", "WinDbgX", "cdb", "ntsd"):
+            row(name, "FOUND - DAP NOT TESTED" if found.get(name) else "NOT FOUND")
+        for package in appx:
+            row(package["Name"], "APPX FOUND - DAP NOT TESTED")
+    heading("Debugger check complete")
     return 0
 
 
@@ -270,5 +622,5 @@ if __name__ == "__main__":
     try:
         sys.exit(main())
     except KeyboardInterrupt:
-        print("\nDebugger check cancelled.")
+        print("\nDebugger check interrupted.")
         sys.exit(130)
