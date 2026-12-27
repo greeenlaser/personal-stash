@@ -1,0 +1,274 @@
+#!/usr/bin/env python3
+
+import platform
+import shutil
+import subprocess
+import sys
+import os
+
+from pathlib import Path
+from functools import partial
+from importlib.metadata import version, PackageNotFoundError
+
+
+# Always print output immediately.
+print = partial(print, flush=True)
+
+
+def section(name):
+    print(f"\n=== {name} ===")
+
+
+def check_commands(names):
+    for name in names:
+        path = shutil.which(name)
+        print(f"{name:<22} {path or 'NOT FOUND'}")
+
+
+def run_command(args):
+    if not shutil.which(args[0]):
+        return
+
+    print(f"\nRunning: {' '.join(args)}")
+
+    try:
+        subprocess.run(args, check=False)
+    except OSError as error:
+        print(f"Failed to execute {args[0]}: {error}")
+
+
+def check_python():
+    section("Python debugger modules")
+
+    print(f"{'Python version':<22} {platform.python_version()}")
+    print(f"{'Python executable':<22} {sys.executable}")
+
+    import pdb
+
+    print(f"{'pdb':<22} {pdb.__file__}")
+
+    print("Checking debugpy...")
+
+    try:
+        import debugpy
+
+        print(f"{'debugpy':<22} {debugpy.__version__}")
+        print(f"{'debugpy path':<22} {debugpy.__file__}")
+    except ImportError:
+        print(f"{'debugpy':<22} NOT FOUND")
+
+    print("Checking PyInstaller...")
+
+    try:
+        print(f"{'PyInstaller':<22} {version('pyinstaller')}")
+    except PackageNotFoundError:
+        print(f"{'PyInstaller':<22} NOT FOUND")
+
+
+def check_versions():
+    section("Debugger versions")
+
+    for name in ("gdb", "lldb"):
+        path = shutil.which(name)
+
+        if not path:
+            print(f"{name:<22} NOT FOUND")
+            continue
+
+        print(f"Checking {name} version...")
+
+        try:
+            result = subprocess.run(
+                [path, "--version"],
+                capture_output=True,
+                text=True,
+                timeout=10
+            )
+
+            lines = result.stdout.strip().splitlines()
+
+            if lines:
+                print(f"{name:<22} {lines[0]}")
+            else:
+                print(f"{name:<22} VERSION UNAVAILABLE")
+
+        except subprocess.TimeoutExpired:
+            print(f"{name:<22} VERSION CHECK TIMED OUT")
+        except OSError as error:
+            print(f"{name:<22} VERSION CHECK FAILED: {error}")
+
+
+def check_linux():
+    section("Installed debuggers")
+
+    check_commands([
+        "gdb",
+        "gdb-multiarch",
+        "lldb",
+        "lldb-dap",
+        "lldb-server",
+        "rust-gdb",
+        "rust-lldb",
+        "debugpy",
+        "pdb"
+    ])
+
+    section("Compilers and runtimes")
+
+    check_commands([
+        "python",
+        "python3",
+        "pyinstaller",
+        "clang",
+        "clang++",
+        "gcc",
+        "g++",
+        "rustc",
+        "zig",
+        "nasm",
+        "as"
+    ])
+
+    check_versions()
+    check_python()
+
+    if shutil.which("pacman"):
+        section("Installed debugger packages")
+
+        run_command([
+            "pacman", "-Q",
+            "gdb", "lldb", "python-debugpy"
+        ])
+
+        section("Available debugger packages")
+
+        run_command([
+            "pacman", "-Ss",
+            "^(gdb|lldb|python-debugpy)$"
+        ])
+
+    elif shutil.which("apt-cache"):
+        section("Available debugger packages")
+
+        run_command([
+            "apt-cache", "policy",
+            "gdb", "lldb", "python3-debugpy"
+        ])
+
+    elif shutil.which("dnf"):
+        section("Available debugger packages")
+
+        run_command([
+            "dnf", "list", "--available",
+            "gdb", "lldb", "python3-debugpy"
+        ])
+
+    else:
+        section("Available debugger packages")
+        print("No supported package manager found")
+
+
+def check_windows():
+    section("Installed debuggers")
+
+    check_commands([
+        "gdb",
+        "lldb",
+        "lldb-dap",
+        "lldb-server",
+        "rust-gdb",
+        "rust-lldb",
+        "rust-windbg",
+        "cdb",
+        "ntsd",
+        "windbg",
+        "WinDbgX",
+        "vsdbg",
+        "debugpy"
+    ])
+
+    section("Compilers and runtimes")
+
+    check_commands([
+        "python",
+        "py",
+        "pyinstaller",
+        "clang",
+        "clang++",
+        "gcc",
+        "g++",
+        "cl",
+        "rustc",
+        "zig",
+        "nasm",
+        "as",
+        "ml64"
+    ])
+
+    check_versions()
+    check_python()
+
+    section("Windows SDK debuggers")
+
+    program_files = os.environ.get(
+        "ProgramFiles(x86)",
+        r"C:\Program Files (x86)"
+    )
+
+    sdk = (
+        Path(program_files)
+        / "Windows Kits"
+        / "10"
+        / "Debuggers"
+        / "x64"
+    )
+
+    print(f"Checking directory: {sdk}")
+
+    if sdk.is_dir():
+        for exe in sorted(sdk.glob("*.exe")):
+            print(f"{exe.name:<22} {exe}")
+    else:
+        print("Windows SDK debugger directory NOT FOUND")
+
+    section("Available Winget packages")
+
+    if shutil.which("winget"):
+        for name in ("GDB", "LLVM", "WinDbg", "debugpy"):
+            run_command([
+                "winget",
+                "search",
+                name,
+                "--accept-source-agreements"
+            ])
+    else:
+        print("Winget NOT FOUND")
+
+
+def main():
+    system = platform.system()
+
+    print("dbgcheck")
+    print("=" * 60)
+    print(f"Operating system: {system}")
+    print(f"OS version:       {platform.release()}")
+    print(f"Architecture:     {platform.machine()}")
+
+    if system == "Linux":
+        check_linux()
+    elif system == "Windows":
+        check_windows()
+    else:
+        print(f"Unsupported operating system: {system}")
+        return 1
+
+    print("\n=== Debugger check complete ===")
+    return 0
+
+
+if __name__ == "__main__":
+    try:
+        sys.exit(main())
+    except KeyboardInterrupt:
+        print("\nDebugger check cancelled.")
+        sys.exit(130)
