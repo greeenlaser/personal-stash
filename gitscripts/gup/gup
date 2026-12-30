@@ -1,0 +1,295 @@
+#!/bin/sh
+""":"
+if [ -n "${MSYSTEM:-}" ] && command -v python >/dev/null 2>&1; then
+	exec python -u "$0" "$@"
+fi
+if command -v python3 >/dev/null 2>&1; then
+	exec python3 -u "$0" "$@"
+fi
+if command -v python >/dev/null 2>&1; then
+	exec python -u "$0" "$@"
+fi
+printf '%s\n' '[ERROR] Python 3 is required.' >&2
+exit 1
+":"""
+
+import argparse
+import os
+import shutil
+import subprocess
+import sys
+
+
+PROCESSED = 0
+FAILED = 1
+SKIPPED = 2
+MAX_DEPTH = 5
+
+
+def log(label, message=""):
+	print(f"    [{label}]" + (f" {message}" if message else ""), flush=True)
+
+
+def git(repo, *args, read_only=False):
+	env = dict(os.environ, GIT_NO_LAZY_FETCH="1") if read_only else None
+	options = ["--no-optional-locks"] if read_only else []
+	return subprocess.run(
+		["git", *options, "-C", repo, *args],
+		env=env,
+		capture_output=True,
+		encoding="utf-8",
+		errors="replace"
+	)
+
+
+def details(result):
+	for output in (result.stdout, result.stderr):
+		for line in output.splitlines():
+			print(f"        {line}", flush=True)
+
+
+def run(repo, verbose, label, message, *args):
+	result = git(repo, *args)
+	if result.returncode != 0:
+		log("ERROR", message)
+		details(result)
+		return False
+	log(label, message)
+	if verbose:
+		details(result)
+	return True
+
+
+def find_repositories(verbose, errors):
+	def on_error(error):
+		log("ERROR", f"Cannot scan {error.filename}: {error.strerror}")
+		errors.append(error)
+
+	for root, dirs, files in os.walk(".", onerror=on_error):
+		dirs.sort()
+		depth = len(os.path.relpath(root, ".").split(os.sep)) if root != "." else 0
+		found = ".git" in dirs or ".git" in files
+		if ".git" in dirs:
+			dirs.remove(".git")
+		if depth >= MAX_DEPTH:
+			dirs.clear()
+		if verbose and not found:
+			log("SCAN", f"{root} (depth {depth})")
+		if found:
+			yield root
+
+
+def validate_repository(repo, read_only=False):
+	result = git(repo, "rev-parse", "--show-toplevel", read_only=read_only)
+	if result.returncode != 0:
+		log("ERROR", "Invalid Git repository")
+		details(result)
+		return False
+	if not os.path.samefile(repo, result.stdout.rstrip("\r\n")):
+		log("ERROR", "Repository path mismatch; skipped")
+		return False
+	return True
+
+
+def current_branch(repo, read_only=False):
+	result = git(repo, "symbolic-ref", "--quiet", "HEAD", read_only=read_only)
+	if result.returncode == 0:
+		return result.stdout.strip()
+	if result.returncode == 1:
+		return None
+	log("ERROR", "Cannot resolve HEAD")
+	details(result)
+	raise RuntimeError("Invalid HEAD")
+
+
+def valid_head(repo, read_only=False):
+	result = git(repo, "rev-parse", "--verify", "HEAD^{commit}", read_only=read_only)
+	if result.returncode != 0:
+		log("ERROR", "HEAD does not reference a valid commit")
+		details(result)
+		return False
+	return True
+
+
+def branches(repo, read_only=False):
+	result = git(repo, "for-each-ref",
+		"--format=%(refname)%09%(upstream)", "refs/heads/", read_only=read_only)
+	if result.returncode != 0:
+		log("ERROR", "Cannot list local branches")
+		details(result)
+		raise RuntimeError("Cannot list local branches")
+	return [tuple(line.split("\t", 1)) for line in result.stdout.splitlines()]
+
+
+def short(ref):
+	for prefix in ("refs/heads/", "refs/remotes/"):
+		if ref.startswith(prefix):
+			return ref[len(prefix):]
+	return ref
+
+
+def upstream_available(repo, branch, upstream):
+	if not upstream:
+		log("WARNING", f"{short(branch)} has no configured upstream; kept locally")
+		return False
+	present = git(repo, "show-ref", "--verify", "--quiet", upstream, read_only=True)
+	if present.returncode == 1:
+		log("WARNING", f"{short(branch)} -> {short(upstream)}: upstream branch missing; kept locally")
+		return False
+	if present.returncode != 0:
+		details(present)
+		raise RuntimeError(f"Cannot inspect {short(upstream)}")
+	return True
+
+
+def create_tracking_branches(repo, verbose, local_branches):
+	# A remote-tracking ref is only a candidate, never a reason to overwrite a local branch.
+	remotes = git(repo, "remote", read_only=True)
+	refs = git(repo, "for-each-ref", "--format=%(refname)%09%(symref)", "refs/remotes/", read_only=True)
+	if remotes.returncode or refs.returncode:
+		details(remotes)
+		details(refs)
+		raise RuntimeError("Cannot list remote branches")
+
+	prefixes = sorted((f"refs/remotes/{remote}/" for remote in remotes.stdout.splitlines()), key=len, reverse=True)
+	local = dict(local_branches)
+	tracked = {upstream for upstream in local.values() if upstream}
+	candidates = {}
+	for line in refs.stdout.splitlines():
+		ref, symbolic = line.split("\t", 1)
+		if symbolic or ref in tracked:
+			continue
+		prefix = next((p for p in prefixes if ref.startswith(p)), None)
+		if prefix is None:
+			log("WARNING", f"{short(ref)} has no configured remote; skipped")
+			continue
+		name = ref[len(prefix):]
+		if not name or name == "HEAD":
+			continue
+		candidates.setdefault(name, []).append(ref)
+
+	failed = False
+	for name, upstreams in sorted(candidates.items()):
+		local_ref = f"refs/heads/{name}"
+		if local_ref in local:
+			log("WARNING", f"{name} already exists locally; tracking unchanged ({', '.join(map(short, upstreams))})")
+			continue
+		if len(upstreams) > 1:
+			log("WARNING", f"{name} has multiple upstream candidates; skipped ({', '.join(map(short, upstreams))})")
+			continue
+		upstream = upstreams[0]
+		if any(ref.startswith(local_ref + "/") or local_ref.startswith(ref + "/") for ref in local):
+			log("WARNING", f"{name} conflicts with a local branch; skipped")
+			continue
+		if run(repo, verbose, "CREATED", f"{name} -> {short(upstream)}", "branch", "--track=direct", "--no-recurse-submodules", "--", name, upstream):
+			local[local_ref] = upstream
+		else:
+			failed = True
+	return not failed
+
+
+def main():
+	parser = argparse.ArgumentParser(description=DESCRIPTION)
+	parser.add_argument("--v", action="store_true", help="Show verbose output")
+	args = parser.parse_args()
+
+	if not shutil.which("git"):
+		log("ERROR", "Git not found in PATH")
+		return 1
+
+	if sys.version_info.major != 3:
+		log("ERROR", "Python 3 is required")
+		return 1
+
+	counts = [0, 0, 0]
+	scan_errors = []
+	# Discover first so a modifying tool cannot change the traversal mid-scan.
+	repositories = list(find_repositories(args.v, scan_errors))
+	for repo in repositories:
+		print(f"=== {repo} ===", flush=True)
+		try:
+			if validate_repository(repo):
+				counts[process_repo(repo, args.v)] += 1
+			else:
+				counts[FAILED] += 1
+		except (OSError, RuntimeError) as error:
+			log("ERROR", str(error))
+			counts[FAILED] += 1
+
+	print()
+	print("=== Summary ===")
+	print(f"Repositories processed: {counts[PROCESSED]}")
+	print(f"Repositories failed:    {counts[FAILED]}")
+	print(f"Repositories skipped:   {counts[SKIPPED]}")
+	if scan_errors:
+		print(f"Directory scan errors:   {len(scan_errors)}")
+	return 1 if counts[FAILED] or scan_errors else 0
+
+
+DESCRIPTION = "Safely update and discover branches."
+
+
+def process_repo(repo, verbose):
+	original = current_branch(repo, read_only=True)
+	if original is None:
+		log("SKIP", "Detached HEAD")
+		return SKIPPED
+	if not valid_head(repo, read_only=True):
+		return FAILED
+
+	status = git(repo, "status", "--porcelain", "--untracked-files=no", read_only=True)
+	stashes = git(repo, "stash", "list", "--format=%H", read_only=True)
+	if status.returncode or stashes.returncode:
+		log("ERROR", "Cannot inspect local changes and stashes")
+		details(status)
+		details(stashes)
+		return FAILED
+	if stashes.stdout:
+		log("WARNING", f"{len(stashes.stdout.splitlines())} stash(es) preserved")
+	if status.stdout:
+		log("SKIP", "Uncommitted tracked changes")
+		details(status)
+		return SKIPPED
+
+	if not run(repo, verbose, "FETCHED", "All remotes", "fetch", "--all", "--prune"):
+		return FAILED
+	local_branches = branches(repo)
+	failed = False
+	for branch, upstream in local_branches:
+		if not upstream_available(repo, branch, upstream):
+			continue
+		comparison = git(repo, "rev-list", "--left-right", "--count", f"{branch}...{upstream}", read_only=True)
+		if comparison.returncode != 0:
+			log("ERROR", f"{short(branch)} -> {short(upstream)}")
+			details(comparison)
+			failed = True
+			continue
+		ahead, behind = map(int, comparison.stdout.split())
+		name = f"{short(branch)} -> {short(upstream)}"
+		if ahead and behind:
+			log("ERROR", f"{name} (diverged: {ahead} ahead, {behind} behind)")
+			failed = True
+		elif ahead:
+			log("AHEAD", f"{name} ({ahead} local commit(s) preserved)")
+		elif not behind:
+			log("UP TO DATE", name)
+		elif branch == original:
+			if current_branch(repo, read_only=True) != original:
+				log("ERROR", "Current branch changed; merge aborted")
+				failed = True
+				break
+			if not run(repo, verbose, "UPDATED", name, "merge", "--ff-only", "--no-autostash", "--no-overwrite-ignore", upstream):
+				failed = True
+		else:
+			# A local fetch enforces fast-forward-only and refuses checked-out worktree branches.
+			# No branch switch, force flag, or stash operation is needed.
+			if not run(repo, verbose, "UPDATED", name, "fetch", "--no-tags", "--no-prune", "--no-write-fetch-head", "--no-recurse-submodules", ".", f"{upstream}:{branch}"):
+				failed = True
+	if not create_tracking_branches(repo, verbose, local_branches):
+		failed = True
+	log("PRESERVED", f"Current branch: {short(original)}")
+	return FAILED if failed else PROCESSED
+
+
+if __name__ == "__main__":
+	sys.exit(main())
