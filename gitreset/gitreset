@@ -50,13 +50,14 @@ while IFS= read -r -d '' gitdir; do
                 --format='%(refname:short)' refs/heads/
         )
 
-        # Restore the original branch
-        if git switch --quiet "$original"; then
-            echo "    [RESTORED] $original"
-        else
-            echo "    [ERROR] Failed to restore $original"
-            result=1
-        fi
+		# Restore the original branch
+		if git switch --quiet "$original"; then
+			git clean -fd || exit 1
+			echo "    [RESTORED] $original"
+		else
+			echo "    [ERROR] Failed to restore $original"
+			result=1
+		fi
 
         exit "$result"
     )
