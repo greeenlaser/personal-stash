@@ -1,0 +1,49 @@
+#!/usr/bin/env bash
+
+set -e
+
+changed=0
+unchanged=0
+
+echo "Synchronizing line endings..."
+
+while IFS= read -r -d '' file; do
+	case "${file##*/}" in
+		*.bat|*.cmd)
+			format=CRLF
+			expression='s/\r$//; s/$/\r/'
+			;;
+
+		*.sh|*.py|*.md)
+			format=LF
+			expression='s/\r$//'
+			;;
+
+		*.*)
+			continue
+			;;
+
+		*)
+			format=LF
+			expression='s/\r$//'
+			;;
+	esac
+
+	if sed "$expression" "$file" | cmp -s "$file" -; then
+		echo "    [UNCHANGED | $format] $file"
+		unchanged=$((unchanged + 1))
+	else
+		sed -i "$expression" "$file"
+		echo "    [CHANGED   | $format] $file"
+		changed=$((changed + 1))
+	fi
+done < <(
+	find . -type d -name .git -prune -o -type f -print0
+)
+
+echo
+echo "=== Summary ==="
+echo "Files processed: $((changed + unchanged))"
+echo "Files changed:   $changed"
+echo "Files unchanged: $unchanged"
+echo "Sync complete!"

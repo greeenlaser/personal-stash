@@ -24,4 +24,4 @@ pause
 
 :: Restart Windows Explorer to apply changes immediately
 taskkill /f /im explorer.exe
-start explorer.exe
+start explorer.exe
