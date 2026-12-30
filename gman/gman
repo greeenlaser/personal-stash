@@ -1,0 +1,957 @@
+#!/bin/sh
+""":"
+script="$0"
+case "$script" in
+	*/*) ;;
+	*)
+		if [ ! -f "$script" ]; then
+			script=$(command -v "$script") || exit 1
+		fi
+		;;
+esac
+script_dir=$(cd -- "$(dirname -- "$script")" && pwd -P) || exit 1
+script="$script_dir/$(basename -- "$script")"
+if command -v cygpath >/dev/null 2>&1; then
+	script=$(cygpath -aw "$script") || exit 1
+fi
+if [ -n "${MSYSTEM:-}" ] && command -v python >/dev/null 2>&1; then
+	exec python -u "$script" "$@"
+fi
+if command -v python3 >/dev/null 2>&1; then
+	exec python3 -u "$script" "$@"
+fi
+if command -v python >/dev/null 2>&1; then
+	exec python -u "$script" "$@"
+fi
+printf '%s\n' '[ERROR] Python 3 is required.' >&2
+exit 1
+":"""
+
+import argparse
+import hashlib
+import json
+import os
+import shutil
+import subprocess
+import sys
+import tempfile
+import time
+from pathlib import Path
+
+
+PROCESSED = 0
+FAILED = 1
+SKIPPED = 2
+MAX_DEPTH = 5
+FETCH_TTL = 30
+FETCH_TIMEOUT = 120
+
+
+class GitError(RuntimeError):
+	def __init__(self, message, result):
+		super().__init__(message)
+		self.result = result
+
+
+def log(label, message):
+	print(f"    [{label}] {message}", flush=True)
+
+
+def git(repo, *args, read_only=True, timeout=None):
+	env = dict(os.environ, LC_ALL="C")
+	# Resolve each discovered repository, not a caller's exported Git paths.
+	for key in ("GIT_DIR", "GIT_WORK_TREE", "GIT_COMMON_DIR", "GIT_INDEX_FILE", "GIT_OBJECT_DIRECTORY", "GIT_ALTERNATE_OBJECT_DIRECTORIES", "GIT_PREFIX", "GIT_NAMESPACE"):
+		env.pop(key, None)
+	if read_only:
+		env["GIT_NO_LAZY_FETCH"] = "1"
+	options = ["--no-optional-locks"] if read_only else []
+	try:
+		return subprocess.run(
+			["git", *options, "-c", "color.ui=false", "-c", "submodule.recurse=false", "-C", repo, *args],
+			env=env,
+			capture_output=True,
+			encoding="utf-8",
+			errors="replace",
+			timeout=timeout
+		)
+	except FileNotFoundError as error:
+		raise RuntimeError("Git executable not found; install Git or check PATH.") from error
+	except PermissionError as error:
+		raise RuntimeError(f"Cannot execute Git: {error.strerror}") from error
+	except subprocess.TimeoutExpired as error:
+		def decode(output):
+			return output.decode("utf-8", errors="replace") if isinstance(output, bytes) else output or ""
+		result = subprocess.CompletedProcess(error.cmd, None, decode(error.stdout), decode(error.stderr))
+		raise GitError(f"Git {args[0]} timed out after {timeout} seconds", result) from error
+
+
+def details(result):
+	for output in (result.stdout, result.stderr):
+		for line in output.splitlines():
+			print(f"        {line}", flush=True)
+
+
+def checked(repo, message, *args, refs=False):
+	result = git(repo, *args)
+	if result.returncode or (refs and result.stderr):
+		raise GitError(message, result)
+	return result.stdout
+
+
+def report_error(error):
+	log("ERROR", str(error))
+	if isinstance(error, GitError):
+		details(error.result)
+		if not (error.result.stdout.strip() or error.result.stderr.strip()) and error.result.returncode not in (0, None):
+			log("INFO", f"Git exited with code {error.result.returncode} without diagnostics.")
+
+
+def find_repositories(verbose, errors):
+	seen = set()
+	repositories = []
+	scan_logs = []
+
+	def on_error(error):
+		log("ERROR", f"Cannot scan {error.filename}: {error.strerror}")
+		errors.append(error)
+
+	def add(repo):
+		key = path_key(repo)
+		if key not in seen:
+			seen.add(key)
+			repositories.append(repo)
+
+	# Resolve the enclosing worktree, but never expand the downward scan to
+	# that worktree's root. Only the original current directory is scanned.
+	try:
+		result = git(".", "rev-parse", "--show-toplevel")
+		if result.returncode == 0:
+			top = result.stdout.rstrip("\r\n")
+			if not top:
+				raise RuntimeError("Git returned an empty repository path")
+			try:
+				add(os.path.relpath(top, "."))
+			except ValueError:
+				add(top)
+		elif not (os.path.lexists(".git") or "not a git repository" in result.stderr.lower()
+			or "must be run in a work tree" in result.stderr.lower()):
+			raise GitError("Cannot discover enclosing repository", result)
+	except (OSError, RuntimeError, ValueError) as error:
+		report_error(error)
+		errors.append(error)
+
+	for root, dirs, files in os.walk(".", onerror=on_error):
+		dirs.sort()
+		depth = len(os.path.relpath(root, ".").split(os.sep)) if root != "." else 0
+		found = ".git" in dirs or ".git" in files
+		if ".git" in dirs:
+			dirs.remove(".git")
+		if depth >= MAX_DEPTH:
+			dirs.clear()
+		if verbose and not found:
+			scan_logs.append((root, depth))
+		if found:
+			add(root)
+
+	if repositories and verbose:
+		for root, depth in scan_logs:
+			log("INFO", f"Scan {root} (depth {depth})")
+	return repositories
+
+
+def validate_repository(repo):
+	top = checked(repo, "Invalid Git repository", "rev-parse", "--show-toplevel")
+	if not os.path.samefile(repo, top.rstrip("\r\n")):
+		raise RuntimeError("Repository path mismatch")
+	checked(repo, "HEAD does not reference a valid commit (empty or damaged repository)", "rev-parse", "--verify", "HEAD^{commit}")
+
+
+def current_branch(repo):
+	result = git(repo, "symbolic-ref", "--quiet", "HEAD")
+	if result.returncode == 0:
+		return result.stdout.strip()
+	if result.returncode == 1:
+		return None
+	raise GitError("Cannot resolve HEAD", result)
+
+
+def operation_state(repo):
+	git_dir = checked(repo, "Cannot locate Git directory", "rev-parse", "--absolute-git-dir").rstrip("\r\n")
+	return tuple(name for name in (
+		"rebase-merge", "rebase-apply", "sequencer", "BISECT_START",
+		"MERGE_HEAD", "CHERRY_PICK_HEAD", "REVERT_HEAD"
+	) if os.path.exists(os.path.join(git_dir, name)))
+
+
+def short(ref):
+	for prefix in ("refs/heads/", "refs/remotes/"):
+		if ref.startswith(prefix):
+			return ref[len(prefix):]
+	return ref
+
+
+def branches(repo):
+	output = checked(repo, "Cannot list branches", "for-each-ref",
+		"--format=%(refname)%09%(upstream)%09%(symref)", "refs/heads/", "refs/remotes/", refs=True)
+	local = []
+	remote = []
+	for line in output.splitlines():
+		ref, upstream, symbolic = line.split("\t", 2)
+		if ref.startswith("refs/heads/"):
+			local.append((ref, upstream))
+		elif not symbolic:
+			remote.append(ref)
+	return local, remote
+
+
+def upstream_available(repo, branch, upstream, report=True):
+	if not upstream:
+		if report:
+			log("WARNING", f"{branch} (no configured upstream)")
+		return False
+	present = git(repo, "show-ref", "--verify", "--quiet", upstream)
+	if present.returncode == 1:
+		if report:
+			log("WARNING", f"{branch} -> {short(upstream)} (upstream branch missing)")
+		return False
+	if present.returncode:
+		raise GitError(f"Cannot inspect {short(upstream)}", present)
+	return True
+
+
+def compare(repo, branch, upstream):
+	output = checked(repo, f"Cannot compare {short(branch)} -> {short(upstream)}",
+		"rev-list", "--left-right", "--count", f"{branch}...{upstream}")
+	return tuple(map(int, output.split()))
+
+
+def branch_state(ahead, behind):
+	if ahead and behind:
+		return f" (diverged: {ahead} ahead, {behind} behind)"
+	if ahead:
+		return f" ({ahead} ahead)"
+	if behind:
+		return f" ({behind} behind)"
+	return ""
+
+
+def branch_name(branch, original):
+	return ("* " if branch == original else "  ") + short(branch)
+
+
+def show_working_tree(lines, operations=False):
+	log("CHANGED" if lines or operations else "UNCHANGED", "Working tree")
+	for line in lines:
+		print(f"        {line}", flush=True)
+	if operations:
+		log("INFO", "Git operation in progress")
+
+
+def stash_list(repo):
+	return checked(repo, "Cannot inspect stashes", "stash", "list", "--format=%H").splitlines()
+
+
+def summary(counts, scan_errors):
+	print()
+	print("=== Summary ===")
+	print(f"Repositories processed: {counts[PROCESSED]}")
+	print(f"Repositories failed:    {counts[FAILED]}")
+	print(f"Repositories skipped:   {counts[SKIPPED]}")
+	if scan_errors:
+		print(f"Directory scan errors:  {len(scan_errors)}")
+	return 1 if counts[FAILED] or scan_errors else 0
+
+
+def parse_args():
+	parser = argparse.ArgumentParser(
+		description="GMan (Git Manager) manages the enclosing Git repository and recursively scans the current directory up to five directory levels deep.",
+		epilog=(
+			"Upstream checks:\n"
+			"  All actions share a 30-second fetch cache. Local changes are always checked fresh.\n"
+			"  Remote refs are refreshed when the cache is stale. No action pushes to a remote.\n"
+			"  Failed fetches block updates and resets; status still shows local changes.\n\n"
+			"Branch status:\n"
+			"  *  Current branch\n"
+			"  ahead / behind  Local / upstream commits missing from the other branch\n"
+			"  diverged        Both branches have unique commits\n\n"
+			"Working tree status (XY):\n"
+			"  X = staged (index), Y = unstaged (working tree); a space means unchanged.\n"
+			"  M  Modified       A  Added        D  Deleted\n"
+			"  R  Renamed        C  Copied       T  Type changed\n"
+			"  U  Unmerged       ?? Untracked\n"
+			"  Examples: \"M \" = staged modification; \" M\" = unstaged modification.\n"
+			"  MM = both staged and unstaged; UU = merge conflict.\n"
+			"  Conflict codes: DD, AU, UD, UA, DU, AA, UU."
+		),
+		formatter_class=argparse.RawDescriptionHelpFormatter,
+		allow_abbrev=False
+	)
+	actions = parser.add_mutually_exclusive_group(required=True)
+	actions.add_argument("--status", dest="action", action="store_const", const="status",
+		help="Report branches, upstream differences, working tree changes and stashes without changing local work.")
+	actions.add_argument("--update", dest="action", action="store_const", const="update",
+		help="Fast-forward and create missing tracking branches. Skip tracked edits; preserve stashes.")
+	actions.add_argument("--reset", dest="action", action="store_const", const="reset",
+		help="Preview and reset tracking branches. After confirmation, discard local commits on tracking branches, tracked edits, stashes and non-ignored untracked files. Conflicting ignored files may be overwritten.")
+	parser.add_argument("--v", action="store_true", help="Show verbose output")
+	return parser.parse_args()
+
+
+def run(repo, verbose, success, failure, *args):
+	result = git(repo, *args, read_only=False)
+	if result.returncode:
+		report_error(GitError(failure, result))
+		return False
+	log("CHANGED", success)
+	if verbose:
+		details(result)
+	return True
+
+
+def path_key(path):
+	return os.path.normcase(os.path.realpath(path))
+
+
+def worktrees(repo):
+	output = checked(repo, "Cannot list worktrees", "worktree", "list", "--porcelain", "-z")
+	result = {}
+	path = None
+	for field in output.split("\0"):
+		if field.startswith("worktree "):
+			path = path_key(field[9:])
+		elif field.startswith("branch ") and path is not None:
+			result[field[7:]] = path
+		elif not field:
+			path = None
+	return result
+
+
+def ref_state(repo):
+	return checked(repo, "Cannot inspect refs", "for-each-ref",
+		"--format=%(refname)%09%(objectname)%09%(symref)", refs=True)
+
+
+def cache_directory():
+	override = os.environ.get("GMAN_CACHE_DIR")
+	if override:
+		return Path(override).expanduser().absolute()
+	if os.name == "nt":
+		root = Path(os.environ.get("LOCALAPPDATA") or Path.home() / "AppData" / "Local")
+	else:
+		root = Path(os.environ.get("XDG_CACHE_HOME") or Path.home() / ".cache")
+	return root / "gman"
+
+
+def digest(value):
+	return hashlib.sha256(value.encode("utf-8", errors="surrogatepass")).hexdigest()
+
+
+def remote_state(repo):
+	return checked(repo, "Cannot inspect remote refs", "for-each-ref",
+		"--format=%(refname)%09%(objectname)%09%(symref)", "refs/remotes/", "refs/tags/", refs=True)
+
+
+def fetch_config(repo):
+	# Check destinations even on a cache hit: no local branches, HEAD or
+	# stashes may be updated by an upstream scan.
+	config = checked(repo, "Cannot inspect fetch configuration", "config", "--null", "--list")
+	relevant = []
+	for entry in config.split("\0"):
+		key, _, value = entry.partition("\n")
+		if key.lower().startswith(("remote.", "url.", "fetch.", "extensions.")):
+			relevant.append(entry)
+		if key.lower().startswith("remote.") and key.lower().endswith(".fetch"):
+			if value.startswith("^") or ":" not in value:
+				continue
+			destination = value.split(":", 1)[1]
+			if destination and not destination.startswith(("refs/remotes/", "refs/tags/")):
+				raise RuntimeError(f"Unsafe fetch destination: {destination}")
+	return digest("\0".join(relevant))
+
+
+def fetch_cache_path(repo):
+	# Linked worktrees share remote refs and therefore share one cache entry.
+	group = common_dir(repo)
+	identity = os.stat(group)
+	return cache_directory() / (digest(f"v1:{group}:{identity.st_dev}:{identity.st_ino}") + ".json"), group
+
+
+def cache_matches(path, group, config, refs):
+	try:
+		record = json.loads(path.read_text(encoding="utf-8"))
+		age = time.time() - record["fetched_at"]
+		return (record["schema"] == 1 and record["repository"] == group
+			and 0 <= age < FETCH_TTL and record["config_sha256"] == config
+			and record["remote_refs_sha256"] == digest(refs))
+	except (OSError, ValueError, TypeError, KeyError, OverflowError):
+		return False
+
+
+def save_fetch_cache(path, group, config, refs):
+	# A failed cache write must never prevent normal Git operations.
+	temporary = None
+	try:
+		path.parent.mkdir(parents=True, exist_ok=True)
+		with tempfile.NamedTemporaryFile(mode="w", encoding="utf-8", dir=path.parent, delete=False) as file:
+			temporary = Path(file.name)
+			json.dump({"schema": 1, "repository": group, "fetched_at": time.time(), "ttl_seconds": FETCH_TTL,
+				"config_sha256": config, "remote_refs_sha256": digest(refs)}, file, indent=2)
+			file.write("\n")
+		os.replace(temporary, path)
+		return True
+	except OSError:
+		return False
+	finally:
+		if temporary is not None:
+			try:
+				temporary.unlink(missing_ok=True)
+			except OSError:
+				pass
+
+
+def fetch_remotes(repo, verbose):
+	if not checked(repo, "Cannot list remotes", "remote").strip():
+		log("INFO", "No remotes configured")
+		return
+	config = fetch_config(repo)
+	before = remote_state(repo)
+	path, group = fetch_cache_path(repo)
+	if cache_matches(path, group, config, before):
+		log("INFO", "Using cached remote refs")
+		return
+
+	# A failed or interrupted refresh must not leave a usable previous record.
+	try:
+		path.unlink(missing_ok=True)
+	except OSError:
+		pass
+	log("INFO", "Fetching from remote")
+	result = git(repo, "fetch", "--all", "--prune", "--no-prune-tags", "--no-recurse-submodules",
+		read_only=False, timeout=FETCH_TIMEOUT)
+	if result.returncode:
+		raise GitError("Fetch failed", result)
+	after = remote_state(repo)
+	log("CHANGED" if before != after else "UNCHANGED", "Remote refs")
+	if verbose:
+		details(result)
+	# If configuration changed during fetch, do not cache that result.
+	if config == fetch_config(repo) and not save_fetch_cache(path, group, config, after):
+		log("WARNING", "Fetch cache could not be saved; future checks will fetch again.")
+
+
+def tracking_candidates(repo, local_branches, remote_branches, report=True):
+	# A missing tracking branch may be created only if its name is unambiguous and free.
+	remotes = checked(repo, "Cannot list remotes", "remote").splitlines()
+	prefixes = sorted((f"refs/remotes/{remote}/" for remote in remotes), key=len, reverse=True)
+	local = dict(local_branches)
+	tracked = {upstream for upstream in local.values() if upstream}
+	candidates = {}
+	for ref in remote_branches:
+		if ref in tracked:
+			continue
+		prefix = next((p for p in prefixes if ref.startswith(p)), None)
+		if prefix is None:
+			if report:
+				log("WARNING", f"{short(ref)} (no configured remote)")
+			continue
+		name = ref[len(prefix):]
+		if not name or name == "HEAD":
+			continue
+		candidates.setdefault(name, []).append(ref)
+
+	result = []
+	for name, upstreams in sorted(candidates.items()):
+		local_ref = f"refs/heads/{name}"
+		if local_ref in local:
+			if report:
+				log("WARNING", f"{name} already exists locally ({', '.join(map(short, upstreams))})")
+			continue
+		if len(upstreams) > 1:
+			if report:
+				log("WARNING", f"{name} has multiple upstream candidates ({', '.join(map(short, upstreams))})")
+			continue
+		if any(ref.startswith(local_ref + "/") or local_ref.startswith(ref + "/") for ref in local):
+			if report:
+				log("WARNING", f"{name} conflicts with a local branch")
+			continue
+		upstream = upstreams[0]
+		result.append((name, upstream))
+		local[local_ref] = upstream
+	return result
+
+
+def create_tracking_branch(repo, verbose, name, upstream):
+	subject = f"{name} -> {short(upstream)}"
+	return run(repo, verbose, f"Created {subject}", f"Cannot create {subject}",
+		"branch", "--track=direct", "--no-recurse-submodules", "--", name, upstream)
+
+
+def owned_elsewhere(repo, branch, owners, scanned):
+	owner = owners.get(branch)
+	if owner is None or owner == path_key(repo):
+		return False
+	if owner in scanned:
+		return True
+	raise RuntimeError(f"{short(branch)} (checked out in another worktree)")
+
+
+def common_dir(repo):
+	return path_key(checked(repo, "Cannot locate common Git directory",
+		"rev-parse", "--path-format=absolute", "--git-common-dir").rstrip("\r\n"))
+
+
+def status_repo(repo, verbose):
+	validate_repository(repo)
+	failed = False
+	try:
+		fetch_remotes(repo, verbose)
+	except GitError as error:
+		report_error(error)
+		log("WARNING", "Upstream refs may be stale; showing local status.")
+		failed = True
+	original = current_branch(repo)
+	if original is None:
+		log("INFO", "Detached HEAD")
+	if operation_state(repo):
+		log("INFO", "Git operation in progress")
+	local_branches, remote_branches = branches(repo)
+	for branch, upstream in local_branches:
+		name = branch_name(branch, original)
+		try:
+			if not upstream_available(repo, name, upstream):
+				continue
+			ahead, behind = compare(repo, branch, upstream)
+			log("CHANGED" if ahead or behind else "UNCHANGED",
+				f"{name} -> {short(upstream)}{branch_state(ahead, behind)}")
+		except (RuntimeError, ValueError) as error:
+			report_error(error)
+			failed = True
+
+	tracked = {upstream for _, upstream in local_branches if upstream}
+	for remote in remote_branches:
+		if remote not in tracked:
+			log("INFO", f"Remote only: {short(remote)}")
+
+	working = git(repo, "status", "--short", "--untracked-files=normal", "--ignore-submodules=none")
+	if working.returncode:
+		raise GitError("Cannot inspect working tree", working)
+	show_working_tree(working.stdout.splitlines())
+	stashes = stash_list(repo)
+	if stashes:
+		log("INFO", f"{len(stashes)} stash(es)")
+	return FAILED if failed else PROCESSED
+
+
+
+def update_repo(repo, verbose, scanned):
+	validate_repository(repo)
+	original = current_branch(repo)
+	if original is None:
+		log("SKIP", "Detached HEAD")
+		return SKIPPED
+	if operation_state(repo):
+		log("SKIP", "Git operation in progress")
+		return SKIPPED
+
+	fetch_remotes(repo, verbose)
+	if current_branch(repo) != original or operation_state(repo):
+		log("SKIP", "Git state changed during fetch")
+		return SKIPPED
+
+	status = checked(repo, "Cannot inspect working tree", "status",
+		"--porcelain", "--untracked-files=normal", "--ignore-submodules=none").splitlines()
+	dirty = any(not line.startswith("?? ") for line in status)
+	stashes = stash_list(repo)
+	local_branches, remote_branches = branches(repo)
+	owners = worktrees(repo)
+	failed = False
+	for branch, upstream in local_branches:
+		display = branch_name(branch, original)
+		name = f"{display} -> {short(upstream)}"
+		try:
+			if not upstream_available(repo, display, upstream):
+				continue
+			ahead, behind = compare(repo, branch, upstream)
+			state = branch_state(ahead, behind)
+			if not ahead and not behind:
+				log("UNCHANGED", name)
+				continue
+			if dirty:
+				log("CHANGED", f"{name}{state}")
+				continue
+			if behind and owned_elsewhere(repo, branch, owners, scanned):
+				continue
+			if ahead and behind:
+				log("ERROR", f"{name}{state}")
+				failed = True
+			elif ahead:
+				log("UNCHANGED", f"{name}{state}")
+			elif branch == original:
+				if current_branch(repo) != original:
+					raise RuntimeError("Current branch changed; update aborted")
+				# A fast-forward must not overwrite ignored or untracked local data.
+				if not run(repo, verbose, f"Updated {name}{state}", f"Cannot update {name}",
+					"merge", "--ff-only", "--no-autostash", "--no-overwrite-ignore", upstream):
+					failed = True
+			else:
+				# Git refuses non-fast-forward updates and checked-out branches.
+				if not run(repo, verbose, f"Updated {name}{state}", f"Cannot update {name}",
+					"fetch", "--no-tags", "--no-prune", "--no-write-fetch-head", "--no-recurse-submodules", ".", f"{upstream}:{branch}"):
+					failed = True
+		except (RuntimeError, ValueError) as error:
+			report_error(error)
+			failed = True
+	for name, upstream in tracking_candidates(repo, local_branches, remote_branches):
+		if dirty:
+			log("INFO", f"Remote only: {short(upstream)} (create {name})")
+		elif not create_tracking_branch(repo, verbose, name, upstream):
+			failed = True
+	show_working_tree(status)
+	if stashes:
+		log("INFO", f"{len(stashes)} stash(es)")
+	if dirty:
+		log("SKIP", "Uncommitted tracked changes")
+		return FAILED if failed else SKIPPED
+	return FAILED if failed else PROCESSED
+
+
+
+def confirm_reset():
+	default = "\033[4mn\033[0m" if sys.stdout.isatty() else "n"
+	prompt = f"Reset repositories? [y/{default}]: "
+	while True:
+		try:
+			answer = input(prompt)
+			if not sys.stdin.isatty():
+				print()
+		except (EOFError, KeyboardInterrupt):
+			print()
+			answer = ""
+		if answer == "y":
+			return True
+		if answer in ("", "n"):
+			log("CANCELLED", "Reset cancelled.")
+			return False
+		log("WARNING", "Enter y or n.")
+
+
+def eligible_repo(repo):
+	validate_repository(repo)
+	original = current_branch(repo)
+	if original is None:
+		return "Detached HEAD", None
+	# A hard reset can clear a merge or single cherry-pick/revert, but it does
+	# not reliably clean up a multi-step operation's metadata.
+	if any(state in operation_state(repo) for state in ("rebase-merge", "rebase-apply", "sequencer", "BISECT_START")):
+		return "Git operation in progress", None
+	return None, common_dir(repo)
+
+
+def cleanup_preview(repo):
+	output = checked(repo, "Cannot inspect untracked files", "clean", "-nd")
+	return tuple(line for line in output.splitlines() if line.startswith("Would remove "))
+
+
+def ignored_conflicts(repo, target):
+	ignored = checked(repo, "Cannot inspect ignored files", "ls-files",
+		"--others", "--ignored", "--exclude-standard", "--directory", "-z")
+	if not ignored:
+		return False
+
+	def normalize(path):
+		return path.rstrip("/").lower() if os.name == "nt" else path.rstrip("/")
+
+	def parents(path):
+		while "/" in path:
+			path = path.rsplit("/", 1)[0]
+			yield path
+
+	ignored_paths = {normalize(path) for path in ignored.split("\0") if path}
+	ignored_parents = {parent for path in ignored_paths for parent in parents(path)}
+	tree = checked(repo, "Cannot inspect reset target", "ls-tree", "-r", "--name-only", "-z", target)
+	for path in tree.split("\0"):
+		path = normalize(path)
+		if path in ignored_paths or path in ignored_parents or any(parent in ignored_paths for parent in parents(path)):
+			return True
+	return False
+
+
+def inspect_repo(repo, primary, scanned, report=True):
+	original = current_branch(repo)
+	if original is None:
+		raise RuntimeError("HEAD changed; reset aborted")
+	operations = operation_state(repo)
+	if any(state in operations for state in ("rebase-merge", "rebase-apply", "sequencer", "BISECT_START")):
+		raise RuntimeError("Git operation in progress")
+	status = checked(repo, "Cannot inspect tracked changes", "status",
+		"--porcelain", "--untracked-files=no", "--ignore-submodules=dirty")
+	stashes = stash_list(repo) if primary else []
+	untracked = cleanup_preview(repo)
+	local_branches, remote_branches = branches(repo)
+	owners = worktrees(repo)
+	original_commit = checked(repo, "Cannot resolve HEAD", "rev-parse", "--verify", "HEAD^{commit}").strip()
+	resets = []
+	branch_states = []
+	for branch, upstream in local_branches:
+		if not primary and branch != original:
+			continue
+		if owners.get(branch) in scanned and owners[branch] != path_key(repo):
+			continue
+		if not upstream_available(repo, branch_name(branch, original), upstream, report):
+			continue
+		ahead, behind = compare(repo, branch, upstream)
+		branch_states.append((branch, upstream, ahead, behind))
+		if not ahead and not behind:
+			continue
+		owned_elsewhere(repo, branch, owners, scanned)
+		target = checked(repo, f"Cannot resolve {short(upstream)}", "rev-parse", "--verify", f"{upstream}^{{commit}}").strip()
+		old = checked(repo, f"Cannot resolve {short(branch)}", "rev-parse", "--verify", f"{branch}^{{commit}}").strip()
+		resets.append((branch, upstream, target, ahead, behind, old))
+
+	creates = tracking_candidates(repo, local_branches, remote_branches, report) if primary else []
+	active_target = next((target for branch, _, target, *_ in resets if branch == original), None)
+	ignored = bool((status or operations) and ignored_conflicts(repo, "HEAD"))
+	if active_target and not ignored:
+		ignored = ignored_conflicts(repo, active_target)
+	return {
+		"original": original,
+		"original_commit": original_commit,
+		"refs": ref_state(repo),
+		"branches": local_branches,
+		"owners": owners,
+		"operations": operations,
+		"status": status,
+		"stashes": stashes,
+		"untracked": untracked,
+		"resets": resets,
+		"branch_states": branch_states,
+		"creates": creates,
+		"ignored": ignored
+	}
+
+
+def needs_reset(plan):
+	return any(plan[key] for key in ("status", "operations", "stashes", "untracked", "resets", "creates"))
+
+
+def show_plan(plan):
+	for branch, upstream, ahead, behind in plan["branch_states"]:
+		name = branch_name(branch, plan["original"])
+		log("CHANGED" if ahead or behind else "UNCHANGED",
+			f"{name} -> {short(upstream)}{branch_state(ahead, behind)}")
+	for name, upstream in plan["creates"]:
+		log("INFO", f"Remote only: {short(upstream)} (create {name})")
+	lines = plan["status"].splitlines()
+	lines.extend("?? " + line[len("Would remove "):] for line in plan["untracked"])
+	show_working_tree(lines, bool(plan["operations"]))
+	if plan["stashes"]:
+		log("CHANGED", f"Stashes ({len(plan['stashes'])} to clear)")
+	if not needs_reset(plan):
+		log("UNCHANGED", "Nothing to reset")
+
+
+def apply_reset(repo, verbose, plan):
+	original = plan["original"]
+	if current_branch(repo) != original or checked(repo, "Cannot resolve HEAD", "rev-parse", "--verify", "HEAD^{commit}").strip() != plan["original_commit"]:
+		raise RuntimeError("Current branch changed; reset aborted")
+	status = checked(repo, "Cannot inspect tracked changes", "status",
+		"--porcelain", "--untracked-files=no", "--ignore-submodules=dirty")
+	if status != plan["status"] or operation_state(repo) != plan["operations"] or cleanup_preview(repo) != plan["untracked"]:
+		raise RuntimeError("Working tree changed; reset aborted")
+	for branch, _, _, _, _, old in plan["resets"]:
+		if checked(repo, f"Cannot resolve {short(branch)}", "rev-parse", "--verify", f"{branch}^{{commit}}").strip() != old:
+			raise RuntimeError(f"{short(branch)} changed; reset aborted")
+	if plan["stashes"] and stash_list(repo) != plan["stashes"]:
+		raise RuntimeError("Stashes changed; reset aborted")
+	if plan["status"] or plan["operations"]:
+		if not run(repo, verbose, "Reset working tree", "Cannot reset working tree",
+			"reset", "--hard", "--no-recurse-submodules", "HEAD"):
+			return FAILED
+
+	failed = False
+	active_reset = False
+	for branch, upstream, target, _, _, old in plan["resets"]:
+		name = f"{branch_name(branch, original)} -> {short(upstream)}"
+		if checked(repo, f"Cannot resolve {short(branch)}", "rev-parse", "--verify", f"{branch}^{{commit}}").strip() != old:
+			log("ERROR", f"{short(branch)} changed; reset aborted")
+			failed = True
+			break
+		if branch == original:
+			if current_branch(repo) != original:
+				raise RuntimeError("Current branch changed; reset aborted")
+			active_reset = True
+			args = ("reset", "--hard", "--no-recurse-submodules", target)
+		else:
+			args = ("branch", "--force", "--", short(branch), target)
+		if not run(repo, verbose, f"Reset {name}", f"Cannot reset {name}", *args):
+			failed = True
+	if failed:
+		return FAILED
+	for name, upstream in plan["creates"]:
+		if not create_tracking_branch(repo, verbose, name, upstream):
+			failed = True
+
+	# Clear stashes and clean only after branch resets have succeeded.
+	if failed:
+		return FAILED
+	if plan["stashes"]:
+		if stash_list(repo) != plan["stashes"]:
+			raise RuntimeError("Stashes changed; reset aborted")
+		if not run(repo, verbose, f"Cleared {len(plan['stashes'])} stash(es)", "Cannot clear stashes",
+			"stash", "clear"):
+			return FAILED
+	if plan["untracked"] or plan["status"] or plan["operations"] or active_reset:
+		clean = git(repo, "clean", "-fd", read_only=False)
+		if clean.returncode:
+			raise GitError("Untracked file cleanup failed", clean)
+		if any(line.startswith("Removing ") for line in clean.stdout.splitlines()):
+			log("CHANGED", "Removed non-ignored untracked files")
+		if verbose or clean.stderr:
+			details(clean)
+	return PROCESSED
+
+
+
+def reset_repositories(repositories, scan_errors, verbose):
+	counts = [0, 0, 0]
+	if scan_errors:
+		log("ERROR", "Reset aborted")
+		return summary(counts, scan_errors)
+
+	eligible = []
+	# Validate every repository before fetching or planning any destructive work.
+	for repo in repositories:
+		try:
+			reason, group = eligible_repo(repo)
+			if reason:
+				print(f"=== {repo} ===", flush=True)
+				log("SKIP", reason)
+				counts[SKIPPED] += 1
+			else:
+				eligible.append((repo, group))
+		except (OSError, RuntimeError, ValueError) as error:
+			print(f"=== {repo} ===", flush=True)
+			report_error(error)
+			counts[FAILED] += 1
+	if counts[FAILED]:
+		log("ERROR", "Reset aborted")
+		counts[SKIPPED] += len(eligible)
+		return summary(counts, scan_errors)
+
+	scanned = {path_key(repo) for repo, _ in eligible}
+	groups = set()
+	failed_groups = set()
+	plans = []
+	for repo, group in eligible:
+		print(f"=== {repo} ===", flush=True)
+		primary = group not in groups
+		if group in failed_groups:
+			log("SKIP", "Shared fetch failed")
+			counts[SKIPPED] += 1
+			continue
+		try:
+			if primary:
+				fetch_remotes(repo, verbose)
+				groups.add(group)
+			plan = inspect_repo(repo, primary, scanned)
+			show_plan(plan)
+			if needs_reset(plan):
+				plans.append((repo, primary, plan))
+			else:
+				counts[PROCESSED] += 1
+		except (OSError, RuntimeError, ValueError) as error:
+			report_error(error)
+			if group not in groups:
+				failed_groups.add(group)
+			counts[FAILED] += 1
+	if counts[FAILED]:
+		log("ERROR", "Reset aborted")
+		counts[SKIPPED] += len(plans)
+		return summary(counts, scan_errors)
+	if not plans:
+		return summary(counts, scan_errors)
+
+	print()
+	print(f"{len(plans)} out of {len(repositories)} repositories need reset.")
+	discards = any(plan["status"] or plan["operations"] or plan["stashes"] or plan["untracked"]
+		or any(ahead for _, _, _, ahead, _, _ in plan["resets"]) for _, _, plan in plans)
+	ignored = any(plan["ignored"] for _, _, plan in plans)
+	if discards and ignored:
+		log("WARNING", "Local changes will be discarded; conflicting ignored files may be overwritten.")
+	elif discards:
+		log("WARNING", "Local changes will be discarded.")
+	elif ignored:
+		log("WARNING", "Conflicting ignored files may be overwritten.")
+	if not confirm_reset():
+		counts[SKIPPED] += len(plans)
+		return summary(counts, scan_errors)
+
+	# Revalidate all pending plans before any destructive operation. Fetches are
+	# not repeated after approval; branch resets use the inspected commit IDs.
+	for repo, primary, plan in plans:
+		try:
+			validate_repository(repo)
+			if inspect_repo(repo, primary, scanned, report=False) != plan:
+				raise RuntimeError("Reset plan changed; rerun gman --reset")
+		except (OSError, RuntimeError, ValueError) as error:
+			print(f"=== {repo} ===", flush=True)
+			report_error(error)
+			log("ERROR", "Reset aborted")
+			counts[FAILED] += 1
+			counts[SKIPPED] += len(plans) - 1
+			return summary(counts, scan_errors)
+
+	for repo, _, plan in plans:
+		print(f"=== {repo} ===", flush=True)
+		try:
+			counts[apply_reset(repo, verbose, plan)] += 1
+		except (OSError, RuntimeError, ValueError) as error:
+			report_error(error)
+			counts[FAILED] += 1
+	return summary(counts, scan_errors)
+
+
+
+def main():
+	args = parse_args()
+	if not shutil.which("git"):
+		log("ERROR", "Git not found in PATH; install Git or add it to PATH.")
+		return 1
+
+	scan_errors = []
+	repositories = find_repositories(args.v, scan_errors)
+	if not repositories:
+		if scan_errors:
+			log("ERROR", "Repository discovery failed.")
+			return 1
+		print("[INFO] No Git repositories found.")
+		return 0
+	if args.action == "reset":
+		return reset_repositories(repositories, scan_errors, args.v)
+
+	counts = [0, 0, 0]
+	scanned = {path_key(repo) for repo in repositories}
+	for repo in repositories:
+		print(f"=== {repo} ===", flush=True)
+		try:
+			if args.action == "status":
+				result = status_repo(repo, args.v)
+			else:
+				result = update_repo(repo, args.v, scanned)
+			counts[result] += 1
+		except (OSError, RuntimeError, ValueError) as error:
+			report_error(error)
+			counts[FAILED] += 1
+	return summary(counts, scan_errors)
+
+
+if __name__ == "__main__":
+	try:
+		sys.exit(main())
+	except KeyboardInterrupt:
+		print()
+		log("CANCELLED", "Interrupted.")
+		sys.exit(130)
+	except (OSError, RuntimeError, ValueError) as error:
+		report_error(error)
+		sys.exit(1)
