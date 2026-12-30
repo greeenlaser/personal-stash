@@ -221,6 +221,23 @@ class SharedTests(GitFixture):
 				with self.subTest(tool=name, launcher=launcher):
 					self.assertIn("usage:", self.command(self.base, launcher, ROOT / name / name, "--help"))
 
+	def test_path_launchers(self):
+		for name in ("gup", "grs", "gst"):
+			with self.subTest(tool=name):
+				install = self.base / "installed tools" / name
+				install.mkdir(parents=True)
+				import shutil
+				shutil.copy2(ROOT / name / name, install / name)
+				old_path = self.env["PATH"]
+				try:
+					self.env["PATH"] = str(install) + os.pathsep + old_path
+					self.assertIn("usage:", self.command(self.scan, "bash", name, "--help"))
+					answer = "n\n" if name == "grs" else None
+					out = self.command(self.scan, "bash", name, answer=answer)
+					self.assertIn("repo space" if name != "grs" else "CANCELLED", out)
+				finally:
+					self.env["PATH"] = old_path
+
 	def test_depth_boundary_all_tools(self):
 		five = self.scan / "d1" / "d2" / "d3" / "d4" / "d5"
 		six = five / "d6"
