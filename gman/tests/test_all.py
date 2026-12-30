@@ -181,7 +181,7 @@ class CommandFixture(unittest.TestCase):
 
 	def tool(self, name, cwd=None, answer=None, expected=0, launcher="bash", verbose=False, fresh=True):
 		# Legacy behavior tests require a new upstream fetch each invocation.
-		# Cache tests explicitly opt into the actual 15-second reuse window.
+		# Cache tests explicitly opt into the actual 60-second reuse window.
 		if fresh:
 			for record in Path(self.env["GMAN_CACHE_DIR"]).glob("*.json"):
 				record.unlink()
@@ -384,14 +384,17 @@ class SharedCommandTests(CommandFixture):
 		for launcher in ("sh", sys.executable):
 			with self.subTest(launcher=launcher):
 				out = self.command(self.base, launcher, ROOT / "gman", "--help")
-				for flag in ("--status", "--update", "--reset", "--v"):
+				self.assertEqual(out, self.command(self.base, launcher, ROOT / "gman", "--h"))
+				self.assertIn("--help, --h", out)
+				self.assertNotIn("-h, --help", out)
+				for flag in ("--status", "--st", "--update", "--up", "--reset", "--rs", "--clear-cache", "--cc", "--v"):
 					self.assertIn(flag, out)
-				for term in ("Git Manager", "five directory levels", "15-second", "staged (index)",
+				for term in ("Git Manager", "five directory levels", "60-second", "120 seconds", "staged (index)",
 					"M  Modified", "A  Added", "D  Deleted", "R  Renamed", "C  Copied",
 					"T  Type changed", "U  Unmerged", "?? Untracked", "UU = merge conflict",
 					"confirmation", "stashes", "ahead / behind", "diverged"):
 					self.assertIn(term, out)
-		for args in ((), ("--status", "--reset"), ("--stat",)):
+		for args in ((), ("-h",), ("--status", "--reset"), ("--st", "--up"), ("--cc", "--rs"), ("--stat",)):
 			with self.subTest(args=args):
 				self.command(self.base, sys.executable, ROOT / "gman", *args, expected=2)
 
@@ -399,7 +402,7 @@ class SharedCommandTests(CommandFixture):
 	def test_no_repositories(self):
 		empty = self.base / "empty directory"
 		empty.mkdir()
-		for name in ("update", "reset", "status"):
+		for name in ("update", "reset", "status", "up", "rs", "st"):
 			with self.subTest(tool=name):
 				for verbose in (False, True):
 					out = self.tool(name, cwd=empty, answer="y\n", verbose=verbose)
@@ -1212,7 +1215,7 @@ class CacheTests(GitFixture):
 		self.assertEqual(len(paths), 1)
 		return paths[0]
 
-	def expire(self, record, age=16):
+	def expire(self, record, age=61):
 		data = json.loads(record.read_text())
 		data["fetched_at"] = time.time() - age
 		record.write_text(json.dumps(data))
@@ -1228,14 +1231,14 @@ class CacheTests(GitFixture):
 		self.assertEqual(before, self.local_state())
 		record = self.record()
 		metadata = json.loads(record.read_text())
-		self.assertEqual(metadata["ttl_seconds"], 15)
+		self.assertEqual(metadata["ttl_seconds"], 60)
 		self.assertIn("repository", metadata)
 		self.assertEqual(len(metadata["remote_refs_sha256"]), 64)
 		original_record = record.read_bytes()
 		self.advance_remote("main", "second")
 		(self.repo / "base").write_text("dirty after status")
 		before = self.local_state()
-		out = self.tool("update", fresh=False)
+		out = self.tool("up", fresh=False)
 		self.assertIn("[INFO] Using cached remote refs", out)
 		self.assertNotIn("Fetching from remote", out)
 		self.assertIn("[SKIP] Uncommitted tracked changes", out)
@@ -1254,13 +1257,15 @@ class CacheTests(GitFixture):
 		self.assertTrue((self.repo / "first").is_file())
 		self.assertFalse((self.repo / "second").exists())
 		self.assertEqual(record.read_bytes(), original_record)
+		self.expire(record, age=30)
+		self.assertIn("[INFO] Using cached remote refs", self.tool("st", fresh=False))
 		self.expire(record)
 		out = self.tool("status", fresh=False)
 		self.assertIn("[INFO] Fetching from remote", out)
 		self.assertIn("[CHANGED] Remote refs", out)
 		self.assertIn("(1 behind)", out)
 		self.assertGreater(json.loads(record.read_text())["fetched_at"], metadata["fetched_at"])
-		out = self.tool("reset", answer="y\n", fresh=False)
+		out = self.tool("rs", answer="y\n", fresh=False)
 		self.assertIn("[INFO] Using cached remote refs", out)
 		self.assertNotIn("Fetching from remote", out)
 		self.assertTrue((self.repo / "second").is_file())
@@ -1272,6 +1277,12 @@ class CacheTests(GitFixture):
 		self.git(self.repo, "fetch")
 		out = self.tool("status", fresh=False)
 		self.assertIn("[UNCHANGED] Remote refs", out)
+		self.assertNotIn("Using cached remote refs", out)
+		self.git(self.repo, "merge", "--ff-only", "origin/main")
+		self.commit(self.repo, "local-push")
+		self.git(self.repo, "push", "origin", "main")
+		out = self.tool("st", fresh=False)
+		self.assertIn("[INFO] Fetching from remote", out)
 		self.assertNotIn("Using cached remote refs", out)
 		self.git(self.repo, "config", "remote.origin.tagOpt", "--no-tags")
 		out = self.tool("update", fresh=False)
@@ -1315,6 +1326,57 @@ class CacheTests(GitFixture):
 		self.assertIn("[UNCHANGED] Remote refs", out)
 		self.assertIn("Fetch cache could not be saved", out)
 		self.assertEqual(unavailable.read_text(), "not a cache")
+
+	def test_global_clear_cache_preserves_other_data(self):
+		second = self.scan / "second"
+		self.clone(second)
+		self.tool("st", fresh=False)
+		self.assertEqual(len(self.records()), 2)
+		cache = Path(self.env["GMAN_CACHE_DIR"])
+		corrupt = cache / ("a" * 64 + ".json")
+		corrupt.write_text("invalid json")
+		unrelated = cache / "unrelated.json"
+		unrelated.write_text("preserve")
+		nested = cache / ("b" * 64 + ".json")
+		nested.mkdir()
+		(nested / "data").write_text("preserve directory")
+		regression = self.base / "git-tools-tests"
+		regression.mkdir()
+		(regression / "seed.json").write_text("preserve regression")
+		self.env["GIT_TOOLS_TEST_CACHE"] = str(regression)
+		before = self.snapshot(self.scan)
+		empty = self.base / "outside repositories"
+		empty.mkdir()
+		# No Git executable on PATH: clearing still works from anywhere.
+		old_path = self.env["PATH"]
+		self.env["PATH"] = str(empty)
+		try:
+			out = self.command(empty, sys.executable, ROOT / "gman", "--cc")
+			self.assertEqual(out.strip(), "[CHANGED] Cache cleared.")
+			out = self.command(empty, sys.executable, ROOT / "gman", "--clear-cache")
+			self.assertEqual(out.strip(), "[UNCHANGED] Cache is empty.")
+		finally:
+			self.env["PATH"] = old_path
+		self.assertEqual(before, self.snapshot(self.scan))
+		self.assertEqual(unrelated.read_text(), "preserve")
+		self.assertEqual((nested / "data").read_text(), "preserve directory")
+		self.assertEqual((regression / "seed.json").read_text(), "preserve regression")
+		self.assertFalse(corrupt.exists())
+		self.assertEqual(set(cache.iterdir()), {unrelated, nested})
+		out = self.tool("st", fresh=False)
+		self.assertEqual(out.count("[INFO] Fetching from remote"), 2)
+		self.assertNotIn("Using cached remote refs", out)
+
+	def test_clear_cache_missing_or_invalid_directory(self):
+		out = self.tool("cc", fresh=False)
+		self.assertEqual(out.strip(), "[UNCHANGED] Cache is empty.")
+		path = Path(self.env["GMAN_CACHE_DIR"])
+		self.assertFalse(path.exists())
+		path.write_text("not a directory")
+		out = self.tool("clear-cache", fresh=False, expected=1)
+		self.assertIn("[ERROR] Cannot access cache:", out)
+		self.assertEqual(path.read_text(), "not a directory")
+
 
 	def test_cache_shared_by_worktrees_not_distinct_clones(self):
 		linked = self.scan / "linked"
