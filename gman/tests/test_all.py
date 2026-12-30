@@ -387,14 +387,16 @@ class SharedCommandTests(CommandFixture):
 				self.assertEqual(out, self.command(self.base, launcher, ROOT / "gman", "--h"))
 				self.assertIn("--help, --h", out)
 				self.assertNotIn("-h, --help", out)
-				for flag in ("--status", "--st", "--update", "--up", "--reset", "--rs", "--clear-cache", "--cc", "--v"):
+				self.assertNotIn("--update", out)
+				self.assertNotIn("--up,", out)
+				for flag in ("--status", "--st", "--reset", "--rs", "--clear-cache", "--cc", "--v"):
 					self.assertIn(flag, out)
 				for term in ("Git Manager", "five directory levels", "60-second", "120 seconds", "staged (index)",
 					"M  Modified", "A  Added", "D  Deleted", "R  Renamed", "C  Copied",
 					"T  Type changed", "U  Unmerged", "?? Untracked", "UU = merge conflict",
 					"confirmation", "stashes", "ahead / behind", "diverged"):
 					self.assertIn(term, out)
-		for args in ((), ("-h",), ("--status", "--reset"), ("--st", "--up"), ("--cc", "--rs"), ("--stat",)):
+		for args in ((), ("-h",), ("--status", "--reset"), ("--update",), ("--up",), ("--st", "--up"), ("--cc", "--rs"), ("--stat",)):
 			with self.subTest(args=args):
 				self.command(self.base, sys.executable, ROOT / "gman", *args, expected=2)
 
@@ -402,7 +404,7 @@ class SharedCommandTests(CommandFixture):
 	def test_no_repositories(self):
 		empty = self.base / "empty directory"
 		empty.mkdir()
-		for name in ("update", "reset", "status", "up", "rs", "st"):
+		for name in ("reset", "status", "rs", "st"):
 			with self.subTest(tool=name):
 				for verbose in (False, True):
 					out = self.tool(name, cwd=empty, answer="y\n", verbose=verbose)
@@ -474,7 +476,7 @@ class SharedTests(GitFixture):
 		before_source = self.snapshot(self.source)
 		self.env["GIT_DIR"] = str(self.source / ".git")
 		self.env["GIT_WORK_TREE"] = str(self.source)
-		for name in ("update", "reset", "status"):
+		for name in ("reset", "status"):
 			with self.subTest(tool=name):
 				install = self.base / "installed tools" / name
 				install.mkdir(parents=True)
@@ -508,12 +510,10 @@ class SharedTests(GitFixture):
 		self.assertIn("d1/d2/d3/d4/d5 ===", out)
 		self.assertNotIn("d1/d2/d3/d4/d5/d6 ===", out)
 		self.assertEqual(before, self.snapshot(six))
-		self.tool("update", cwd=self.repo)
-		self.assertIn("new", self.branch_names())
-		self.assertIn("new", self.branch_names(five))
-		self.assertEqual(before, self.snapshot(six))
 		self.remote_branch("reset-new")
 		self.tool("reset", cwd=self.repo, answer="y\n")
+		self.assertIn("new", self.branch_names())
+		self.assertIn("new", self.branch_names(five))
 		self.assertIn("reset-new", self.branch_names())
 		self.assertIn("reset-new", self.branch_names(five))
 		self.assertEqual(self.git(self.repo, "branch", "--show-current"), "main")
@@ -534,7 +534,7 @@ class SharedTests(GitFixture):
 		self.assertNotIn("sibling ===", out)
 		self.assertIn("Repositories processed: 2", out)
 		self.assertEqual(self.snapshot(sibling), before)
-		out = self.tool("update", cwd=sub).replace("\\", "/")
+		out = self.tool("reset", cwd=sub, answer="y\n").replace("\\", "/")
 		self.assertIn("Repositories processed: 2", out)
 		self.assertTrue((self.repo / "incoming").exists())
 		self.assertTrue((nested / "incoming").exists())
@@ -553,7 +553,7 @@ class SharedTests(GitFixture):
 		(self.repo / "base").write_text("detached edit")
 		self.remote_branch("unfetched")
 		before = self.snapshot()
-		for name in ("update", "reset"):
+		for name in ("reset",):
 			with self.subTest(tool=name):
 				out = self.tool(name, answer="y\n")
 				self.assertIn("Detached HEAD", out)
@@ -568,85 +568,17 @@ class SharedTests(GitFixture):
 		self.assertIn("Repositories failed:    1", out)
 
 
-class UpdateTests(GitFixture):
-	def test_fast_forward_discovery_and_stash_preservation(self):
-		out = self.tool("update")
-		self.assertIn("[UNCHANGED] Remote refs", out)
-		self.assertIn("[UNCHANGED] * main -> origin/main", out)
-		self.assertNotIn("[CHANGED]", out)
-		stash = self.stash()
-		(self.repo / "untracked").write_text("keep")
-		(self.repo / "cache").write_text("ignored")
-		self.advance_remote("main", "remote-main")
-		self.advance_remote("indev", "remote-indev")
-		self.remote_branch("feature/new")
-		out = self.tool("update")
-		for message in ("[CHANGED] Remote refs", "[CHANGED] Updated * main -> origin/main (1 behind)",
-			"[CHANGED] Updated   indev -> origin/indev (1 behind)", "[CHANGED] Created feature/new -> origin/feature/new",
-			"[INFO] 1 stash(es)", "[CHANGED] Working tree", "?? untracked"):
-			self.assertIn(message, out)
-		for branch in ("main", "indev", "feature/new"):
-			self.assertEqual(self.git(self.repo, "rev-parse", branch), self.git(self.repo, "rev-parse", f"origin/{branch}"))
-		self.assertEqual(self.git(self.repo, "rev-parse", "feature/new@{upstream}"), self.git(self.repo, "rev-parse", "origin/feature/new"))
-		self.assertEqual(self.git(self.repo, "rev-parse", "refs/stash"), stash)
-		self.assertEqual(self.git(self.repo, "branch", "--show-current"), "main")
-		self.assertEqual((self.repo / "untracked").read_text(), "keep")
-		self.assertEqual((self.repo / "cache").read_text(), "ignored")
-		out = self.tool("update")
-		self.assertIn("[UNCHANGED] Remote refs", out)
-		self.assertIn("[UNCHANGED] * main -> origin/main", out)
-		self.assertIn("[UNCHANGED]   indev -> origin/indev", out)
-		self.assertEqual(out.count("[CHANGED]"), 1)
-		self.assertIn("[CHANGED] Working tree", out)
-
-	def test_dirty_tracked_changes_report_fetched_updates(self):
-		self.advance_remote("main", "remote-main")
-		self.remote_branch("feature")
+class ResetTests(GitFixture):
+	def dirty_fixture(self):
 		self.stash()
-		self.git(self.repo, "config", "merge.autostash", "true")
-		for mode in ("unstaged", "staged", "staged-addition", "staged-deletion"):
-			with self.subTest(mode=mode):
-				self.git(self.repo, "reset", "--hard", "HEAD")
-				if mode == "staged-addition":
-					(self.repo / "new").write_text("new")
-					self.git(self.repo, "add", "new")
-				elif mode == "staged-deletion":
-					self.git(self.repo, "rm", "base")
-				else:
-					(self.repo / "base").write_text(mode)
-					if mode == "staged":
-						self.git(self.repo, "add", "base")
-				before = self.local_state()
-				out = self.tool("update")
-				self.assertIn("[SKIP] Uncommitted tracked changes", out)
-				label = "CHANGED" if mode == "unstaged" else "UNCHANGED"
-				self.assertIn(f"[{label}] Remote refs", out)
-				self.assertIn("[CHANGED] * main -> origin/main (1 behind)", out)
-				self.assertIn("[UNCHANGED]   indev -> origin/indev", out)
-				self.assertIn("[INFO] Remote only: origin/feature (create feature)", out)
-				self.assertIn("[INFO] 1 stash(es)", out)
-				self.assertIn("[CHANGED] Working tree", out)
-				self.assertIn({"unstaged": " M base", "staged": "M  base",
-					"staged-addition": "A  new", "staged-deletion": "D  base"}[mode], out)
-				self.assertIn("Repositories skipped:   1", out)
-				self.assertNotIn("[CHANGED] Updated ", out)
-				self.assertNotIn("[CHANGED] Created ", out)
-				self.assertEqual(self.git(self.source, "rev-parse", "main"), self.git(self.repo, "rev-parse", "origin/main"))
-				self.assertEqual(before, self.local_state())
-
-	def test_local_ahead_and_divergence(self):
-		self.commit(self.repo, "local-main")
 		self.git(self.repo, "switch", "indev")
-		self.commit(self.repo, "local-indev")
+		self.commit(self.repo, "local-only-commit")
 		self.git(self.repo, "switch", "main")
-		main = self.git(self.repo, "rev-parse", "main")
-		indev = self.git(self.repo, "rev-parse", "indev")
-		self.advance_remote("indev", "remote-indev")
-		out = self.tool("update", expected=1)
-		self.assertIn("[UNCHANGED] * main -> origin/main (1 ahead)", out)
-		self.assertIn("diverged:", out)
-		self.assertEqual(main, self.git(self.repo, "rev-parse", "main"))
-		self.assertEqual(indev, self.git(self.repo, "rev-parse", "indev"))
+		(self.repo / "base").write_text("staged")
+		self.git(self.repo, "add", "base")
+		(self.repo / "base").write_text("unstaged")
+		(self.repo / "untracked").write_text("delete")
+		(self.repo / "cache").write_text("keep")
 
 	def test_local_only_deleted_and_ambiguous_names(self):
 		self.remote_branches("deleted", "alias-source")
@@ -663,7 +595,7 @@ class UpdateTests(GitFixture):
 		self.git(self.base, "init", "--bare", "-b", "main", str(other))
 		self.git(self.source, "push", str(other), "ambiguous")
 		self.git(self.repo, "remote", "add", "other", str(other))
-		out = self.tool("update")
+		out = self.tool("reset", answer="y\n")
 		self.assertIn("upstream branch missing", out)
 		self.assertIn("local-only (no configured upstream)", out)
 		self.assertIn("collision already exists locally", out)
@@ -673,82 +605,6 @@ class UpdateTests(GitFixture):
 			self.assertEqual(commit, self.git(self.repo, "rev-parse", name))
 		self.assertFalse({"HEAD", "ambiguous", "alias-source", "prefix/child"} & self.branch_names())
 
-	def test_untracked_and_ignored_conflicts_are_not_overwritten(self):
-		self.git(self.repo, "config", "merge.autostash", "true")
-		# One incoming commit, but isolate each type of conflict locally.
-		for path in ("untracked", "cache"):
-			(self.source / path).write_text("incoming")
-		self.git(self.source, "add", "-f", "untracked", "cache")
-		self.git(self.source, "commit", "-m", "Incoming collision paths")
-		self.git(self.source, "push")
-		head = self.git(self.repo, "rev-parse", "HEAD")
-		for path in ("untracked", "cache"):
-			with self.subTest(path=path):
-				(self.repo / path).write_text("my data")
-				self.tool("update", expected=1)
-				self.assertEqual((self.repo / path).read_text(), "my data")
-				self.assertEqual(head, self.git(self.repo, "rev-parse", "HEAD"))
-				self.assertFalse(self.git(self.repo, "stash", "list"))
-				(self.repo / path).unlink()
-		self.tool("update")
-		for path in ("untracked", "cache"):
-			self.assertEqual((self.repo / path).read_text(), "incoming")
-
-	def test_linked_worktrees_outside_and_inside_scan(self):
-		external = self.base / "linked"
-		self.git(self.repo, "worktree", "add", str(external), "indev")
-		previous = self.git(external, "rev-parse", "HEAD")
-		self.advance_remote("indev", "indev-incoming")
-		out = self.tool("update", expected=1)
-		self.assertIn("checked out in another worktree", out)
-		self.assertEqual(previous, self.git(external, "rev-parse", "HEAD"))
-		self.assertFalse((external / "indev-incoming").exists())
-		linked = self.scan / "linked"
-		self.git(self.repo, "worktree", "move", str(external), str(linked))
-		self.advance_remote("main", "main-incoming")
-		self.remote_branch("feature")
-		out = self.tool("update")
-		self.assertIn("Repositories processed: 2", out)
-		self.assertEqual(out.count("[CHANGED] Created feature"), 1)
-		self.assertIn("[UNCHANGED]   indev -> origin/indev", out)
-		self.assertTrue((self.repo / "main-incoming").is_file())
-		self.assertTrue((linked / "indev-incoming").is_file())
-		self.assertEqual(self.git(self.repo, "branch", "--show-current"), "main")
-		self.assertEqual(self.git(linked, "branch", "--show-current"), "indev")
-
-	def test_operation_in_progress_skips_before_fetch(self):
-		# A merge can have an empty status but still be in progress.
-		head = self.git(self.repo, "rev-parse", "HEAD")
-		(self.repo / ".git" / "MERGE_HEAD").write_text(head + "\n")
-		self.advance_remote("main", "incoming")
-		before = self.snapshot()
-		out = self.tool("update")
-		self.assertIn("[SKIP] Git operation in progress", out)
-		self.assertNotIn("Remote refs", out)
-		self.assertEqual(before, self.snapshot())
-
-	def test_fetch_failure_preserves_work(self):
-		stash = self.stash()
-		self.git(self.repo, "remote", "set-url", "origin", str(self.base / "missing.git"))
-		head = self.git(self.repo, "rev-parse", "HEAD")
-		self.tool("update", expected=1)
-		self.assertEqual(stash, self.git(self.repo, "rev-parse", "refs/stash"))
-		self.assertEqual(head, self.git(self.repo, "rev-parse", "HEAD"))
-
-
-
-
-class ResetTests(GitFixture):
-	def dirty_fixture(self):
-		self.stash()
-		self.git(self.repo, "switch", "indev")
-		self.commit(self.repo, "local-only-commit")
-		self.git(self.repo, "switch", "main")
-		(self.repo / "base").write_text("staged")
-		self.git(self.repo, "add", "base")
-		(self.repo / "base").write_text("unstaged")
-		(self.repo / "untracked").write_text("delete")
-		(self.repo / "cache").write_text("keep")
 
 	def test_changed_and_unchanged_output(self):
 		before = self.local_state()
@@ -1020,7 +876,7 @@ class ResetTests(GitFixture):
 		self.advance_remote("indev", "incoming")
 		self.git(self.repo, "config", "--add", "remote.origin.fetch", "+refs/heads/indev:refs/heads/indev")
 		before = self.snapshot()
-		for name in ("update", "reset"):
+		for name in ("reset",):
 			with self.subTest(tool=name):
 				out = self.tool(name, answer="y\n", expected=1)
 				self.assertIn("Unsafe fetch destination", out)
@@ -1177,7 +1033,7 @@ class FailureTests(GitFixture):
 		self.tool("status", fresh=False)
 		self.remote.rename(self.base / "offline.git")
 		before = self.local_state()
-		for action in ("status", "update", "reset"):
+		for action in ("status", "reset"):
 			with self.subTest(action=action):
 				out = self.tool(action, answer="y\n", expected=1)
 				self.assertIn("[ERROR] Fetch failed", out)
@@ -1190,13 +1046,12 @@ class FailureTests(GitFixture):
 					self.assertIn("1 stash(es)", out)
 				else:
 					self.assertNotIn("[CHANGED] Reset", out)
-					self.assertNotIn("[CHANGED] Updated", out)
 				self.assertEqual(before, self.local_state())
 				self.assertFalse(list(Path(self.env["GMAN_CACHE_DIR"]).glob("*.json")))
 
 	def test_no_remotes_configured(self):
 		self.git(self.repo, "remote", "remove", "origin")
-		for action in ("status", "update", "reset"):
+		for action in ("status", "reset"):
 			with self.subTest(action=action):
 				out = self.tool(action, answer="y\n")
 				self.assertIn("[INFO] No remotes configured", out)
@@ -1238,10 +1093,10 @@ class CacheTests(GitFixture):
 		self.advance_remote("main", "second")
 		(self.repo / "base").write_text("dirty after status")
 		before = self.local_state()
-		out = self.tool("up", fresh=False)
+		out = self.tool("st", fresh=False)
 		self.assertIn("[INFO] Using cached remote refs", out)
 		self.assertNotIn("Fetching from remote", out)
-		self.assertIn("[SKIP] Uncommitted tracked changes", out)
+		self.assertIn(" M base", out)
 		self.assertEqual(before, self.local_state())
 		out = self.tool("reset", answer="n\n", fresh=False)
 		self.assertIn("[INFO] Using cached remote refs", out)
@@ -1251,7 +1106,7 @@ class CacheTests(GitFixture):
 		self.assertEqual(before, self.local_state())
 		self.assertEqual(record.read_bytes(), original_record)
 		self.git(self.repo, "restore", "base")
-		out = self.tool("update", fresh=False)
+		out = self.tool("rs", answer="y\n", fresh=False)
 		self.assertIn("[INFO] Using cached remote refs", out)
 		self.assertNotIn("Fetching from remote", out)
 		self.assertTrue((self.repo / "first").is_file())
@@ -1285,11 +1140,11 @@ class CacheTests(GitFixture):
 		self.assertIn("[INFO] Fetching from remote", out)
 		self.assertNotIn("Using cached remote refs", out)
 		self.git(self.repo, "config", "remote.origin.tagOpt", "--no-tags")
-		out = self.tool("update", fresh=False)
+		out = self.tool("status", fresh=False)
 		self.assertIn("[UNCHANGED] Remote refs", out)
 		self.git(self.repo, "config", "--add", "remote.origin.fetch", "+refs/heads/main:refs/heads/main")
 		before = self.local_state()
-		for action in ("status", "update", "reset"):
+		for action in ("status", "reset"):
 			out = self.tool(action, answer="y\n", expected=1, fresh=False)
 			self.assertIn("Unsafe fetch destination", out)
 			self.assertNotIn("Using cached remote refs", out)
@@ -1387,14 +1242,15 @@ class CacheTests(GitFixture):
 		self.assertEqual(out.count("[UNCHANGED] Remote refs"), 2)
 		self.assertEqual(out.count("[INFO] Using cached remote refs"), 1)
 		self.assertEqual(len(self.records()), 2)
-		out = self.tool("update", fresh=False)
-		self.assertEqual(out.count("[INFO] Using cached remote refs"), 3)
+		out = self.tool("reset", answer="y\n", fresh=False)
+		self.assertEqual(out.count("[INFO] Using cached remote refs"), 2)
+		self.assertIn("Repositories processed: 3", out)
 		self.assertEqual(len(self.records()), 2)
 
 
 if __name__ == "__main__":
 	suite = unittest.TestSuite()
 	loader = unittest.TestLoader()
-	for group in (SharedCommandTests, SharedTests, StatusTests, UpdateTests, ResetTests, FailureTests, CacheTests):
+	for group in (SharedCommandTests, SharedTests, StatusTests, ResetTests, FailureTests, CacheTests):
 		suite.addTests(loader.loadTestsFromTestCase(group))
 	sys.exit(0 if CompactRunner().run(suite).wasSuccessful() else 1)

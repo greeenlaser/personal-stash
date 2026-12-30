@@ -270,7 +270,7 @@ def parse_args():
 			f"  Repository actions share a {FETCH_TTL}-second fetch cache; fetch timeout is {FETCH_TIMEOUT} seconds.\n"
 			"  Local changes are always checked fresh.\n"
 			"  Remote refs are refreshed when the cache is stale. No action pushes to a remote.\n"
-			"  Failed fetches block updates and resets; status still shows local changes.\n\n"
+			"  Failed fetches block resets; status still shows local changes.\n\n"
 			"Branch status:\n"
 			"  *  Current branch\n"
 			"  ahead / behind  Local / upstream commits missing from the other branch\n"
@@ -292,8 +292,6 @@ def parse_args():
 	actions = parser.add_mutually_exclusive_group(required=True)
 	actions.add_argument("--status", "--st", dest="action", action="store_const", const="status",
 		help="Report branches, upstream differences, working tree changes and stashes without changing local work.")
-	actions.add_argument("--update", "--up", dest="action", action="store_const", const="update",
-		help="Fast-forward and create missing tracking branches. Skip tracked edits; preserve stashes.")
 	actions.add_argument("--reset", "--rs", dest="action", action="store_const", const="reset",
 		help="Preview and reset tracking branches. After confirmation, discard local commits on tracking branches, tracked edits, stashes and non-ignored untracked files. Conflicting ignored files may be overwritten.")
 	actions.add_argument("--clear-cache", "--cc", dest="action", action="store_const", const="clear-cache",
@@ -579,79 +577,6 @@ def status_repo(repo, verbose):
 	stashes = stash_list(repo)
 	if stashes:
 		log("INFO", f"{len(stashes)} stash(es)")
-	return FAILED if failed else PROCESSED
-
-
-
-def update_repo(repo, verbose, scanned):
-	validate_repository(repo)
-	original = current_branch(repo)
-	if original is None:
-		log("SKIP", "Detached HEAD")
-		return SKIPPED
-	if operation_state(repo):
-		log("SKIP", "Git operation in progress")
-		return SKIPPED
-
-	fetch_remotes(repo, verbose)
-	if current_branch(repo) != original or operation_state(repo):
-		log("SKIP", "Git state changed during fetch")
-		return SKIPPED
-
-	status = checked(repo, "Cannot inspect working tree", "status",
-		"--porcelain", "--untracked-files=normal", "--ignore-submodules=none").splitlines()
-	dirty = any(not line.startswith("?? ") for line in status)
-	stashes = stash_list(repo)
-	local_branches, remote_branches = branches(repo)
-	owners = worktrees(repo)
-	failed = False
-	for branch, upstream in local_branches:
-		display = branch_name(branch, original)
-		name = f"{display} -> {short(upstream)}"
-		try:
-			if not upstream_available(repo, display, upstream):
-				continue
-			ahead, behind = compare(repo, branch, upstream)
-			state = branch_state(ahead, behind)
-			if not ahead and not behind:
-				log("UNCHANGED", name)
-				continue
-			if dirty:
-				log("CHANGED", f"{name}{state}")
-				continue
-			if behind and owned_elsewhere(repo, branch, owners, scanned):
-				continue
-			if ahead and behind:
-				log("ERROR", f"{name}{state}")
-				failed = True
-			elif ahead:
-				log("UNCHANGED", f"{name}{state}")
-			elif branch == original:
-				if current_branch(repo) != original:
-					raise RuntimeError("Current branch changed; update aborted")
-				# A fast-forward must not overwrite ignored or untracked local data.
-				if not run(repo, verbose, f"Updated {name}{state}", f"Cannot update {name}",
-					"merge", "--ff-only", "--no-autostash", "--no-overwrite-ignore", upstream):
-					failed = True
-			else:
-				# Git refuses non-fast-forward updates and checked-out branches.
-				if not run(repo, verbose, f"Updated {name}{state}", f"Cannot update {name}",
-					"fetch", "--no-tags", "--no-prune", "--no-write-fetch-head", "--no-recurse-submodules", ".", f"{upstream}:{branch}"):
-					failed = True
-		except (RuntimeError, ValueError) as error:
-			report_error(error)
-			failed = True
-	for name, upstream in tracking_candidates(repo, local_branches, remote_branches):
-		if dirty:
-			log("INFO", f"Remote only: {short(upstream)} (create {name})")
-		elif not create_tracking_branch(repo, verbose, name, upstream):
-			failed = True
-	show_working_tree(status)
-	if stashes:
-		log("INFO", f"{len(stashes)} stash(es)")
-	if dirty:
-		log("SKIP", "Uncommitted tracked changes")
-		return FAILED if failed else SKIPPED
 	return FAILED if failed else PROCESSED
 
 
@@ -972,15 +897,10 @@ def main():
 		return reset_repositories(repositories, scan_errors, args.v)
 
 	counts = [0, 0, 0]
-	scanned = {path_key(repo) for repo in repositories}
 	for repo in repositories:
 		print(f"=== {repo} ===", flush=True)
 		try:
-			if args.action == "status":
-				result = status_repo(repo, args.v)
-			else:
-				result = update_repo(repo, args.v, scanned)
-			counts[result] += 1
+			counts[status_repo(repo, args.v)] += 1
 		except (OSError, RuntimeError, ValueError) as error:
 			report_error(error)
 			counts[FAILED] += 1
