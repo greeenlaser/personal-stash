@@ -73,6 +73,27 @@ def run(repo, verbose, label, message, *args):
 	return True
 
 
+def ref_state(repo):
+	result = git(repo, "for-each-ref", "--format=%(refname)%09%(objectname)%09%(symref)", read_only=True)
+	if result.returncode:
+		details(result)
+		raise RuntimeError("Cannot inspect refs")
+	return result.stdout
+
+
+def fetch_remotes(repo, verbose):
+	before = ref_state(repo)
+	result = git(repo, "fetch", "--all", "--prune")
+	if result.returncode:
+		log("ERROR", "Fetch failed")
+		details(result)
+		return False
+	log("CHANGED" if before != ref_state(repo) else "UNCHANGED", "Remote refs")
+	if verbose:
+		details(result)
+	return True
+
+
 def find_repositories(verbose, errors):
 	def on_error(error):
 		log("ERROR", f"Cannot scan {error.filename}: {error.strerror}")
@@ -87,7 +108,7 @@ def find_repositories(verbose, errors):
 		if depth >= MAX_DEPTH:
 			dirs.clear()
 		if verbose and not found:
-			log("SCAN", f"{root} (depth {depth})")
+			log("INFO", f"Scan {root} (depth {depth})")
 		if found:
 			yield root
 
@@ -194,7 +215,7 @@ def create_tracking_branches(repo, verbose, local_branches):
 		if any(ref.startswith(local_ref + "/") or local_ref.startswith(ref + "/") for ref in local):
 			log("WARNING", f"{name} conflicts with a local branch; skipped")
 			continue
-		if run(repo, verbose, "CREATED", f"{name} -> {short(upstream)}", "branch", "--track=direct", "--no-recurse-submodules", "--", name, upstream):
+		if run(repo, verbose, "CHANGED", f"Created {name} -> {short(upstream)}", "branch", "--track=direct", "--no-recurse-submodules", "--", name, upstream):
 			local[local_ref] = upstream
 		else:
 			failed = True
@@ -264,7 +285,7 @@ def process_repo(repo, verbose):
 		details(status)
 		return SKIPPED
 
-	if not run(repo, verbose, "FETCHED", "All remotes", "fetch", "--all", "--prune"):
+	if not fetch_remotes(repo, verbose):
 		return FAILED
 	local_branches = branches(repo)
 	failed = False
@@ -283,24 +304,23 @@ def process_repo(repo, verbose):
 			log("ERROR", f"{name} (diverged: {ahead} ahead, {behind} behind)")
 			failed = True
 		elif ahead:
-			log("AHEAD", f"{name} ({ahead} local commit(s) preserved)")
+			log("UNCHANGED", f"{name} ({ahead} local commit(s) ahead)")
 		elif not behind:
-			log("UP TO DATE", name)
+			log("UNCHANGED", name)
 		elif branch == original:
 			if current_branch(repo, read_only=True) != original:
 				log("ERROR", "Current branch changed; merge aborted")
 				failed = True
 				break
-			if not run(repo, verbose, "UPDATED", name, "merge", "--ff-only", "--no-autostash", "--no-overwrite-ignore", upstream):
+			if not run(repo, verbose, "CHANGED", f"Updated {name}", "merge", "--ff-only", "--no-autostash", "--no-overwrite-ignore", upstream):
 				failed = True
 		else:
 			# A local fetch enforces fast-forward-only and refuses checked-out worktree branches.
 			# No branch switch, force flag, or stash operation is needed.
-			if not run(repo, verbose, "UPDATED", name, "fetch", "--no-tags", "--no-prune", "--no-write-fetch-head", "--no-recurse-submodules", ".", f"{upstream}:{branch}"):
+			if not run(repo, verbose, "CHANGED", f"Updated {name}", "fetch", "--no-tags", "--no-prune", "--no-write-fetch-head", "--no-recurse-submodules", ".", f"{upstream}:{branch}"):
 				failed = True
 	if not create_tracking_branches(repo, verbose, local_branches):
 		failed = True
-	log("PRESERVED", f"Current branch: {short(original)}")
 	return FAILED if failed else PROCESSED
 
 

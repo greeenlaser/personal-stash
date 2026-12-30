@@ -84,7 +84,7 @@ def find_repositories(verbose, errors):
 		if depth >= MAX_DEPTH:
 			dirs.clear()
 		if verbose and not found:
-			log("SCAN", f"{root} (depth {depth})")
+			log("INFO", f"Scan {root} (depth {depth})")
 		if found:
 			yield root
 
@@ -216,14 +216,14 @@ def process_repo(repo, verbose):
 			continue
 		ahead, behind = map(int, comparison.stdout.split())
 		if ahead and behind:
-			label = f"DIVERGED: {ahead} ahead, {behind} behind"
+			label, state = "CHANGED", f" (diverged: {ahead} ahead, {behind} behind)"
 		elif ahead:
-			label = f"AHEAD: {ahead}"
+			label, state = "CHANGED", f" ({ahead} ahead)"
 		elif behind:
-			label = f"BEHIND: {behind}"
+			label, state = "CHANGED", f" ({behind} behind)"
 		else:
-			label = "UP TO DATE"
-		log(label, f"{name} -> {short(upstream)}")
+			label, state = "UNCHANGED", ""
+		log(label, f"{name} -> {short(upstream)}{state}")
 
 
 	# A remote branch is represented locally if any local branch tracks it,
@@ -231,7 +231,7 @@ def process_repo(repo, verbose):
 	tracked_upstreams = {upstream for _, upstream in local_branches if upstream}
 	for remote in remote_branches:
 		if remote not in tracked_upstreams:
-			log("REMOTE ONLY", f"{short(remote)}")
+			log("INFO", f"Remote only: {short(remote)}")
 
 	working = git(repo, "--no-optional-locks", "status", "--short")
 	if working.returncode != 0:
@@ -239,10 +239,10 @@ def process_repo(repo, verbose):
 		details(working)
 		return FAILED
 	if working.stdout:
-		log("WORKING TREE CHANGES", "")
+		log("CHANGED", "Working tree")
 		details(working)
 	else:
-		log("CLEAN", "Working tree")
+		log("UNCHANGED", "Working tree")
 	return FAILED if failed else PROCESSED
 
 

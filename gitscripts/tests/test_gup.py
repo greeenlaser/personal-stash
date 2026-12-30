@@ -3,6 +3,20 @@ from test_all import CompactRunner, GitFixture
 
 
 class GupTests(GitFixture):
+	def test_changed_and_unchanged_output(self):
+		out = self.tool("gup", answer="y\n")
+		self.assertIn("[UNCHANGED] Remote refs", out)
+		self.assertIn("[UNCHANGED] main -> origin/main", out)
+		self.assertNotIn("[CHANGED]", out)
+		self.advance_remote("main", "incoming-change")
+		out = self.tool("gup", answer="y\n")
+		self.assertIn("[CHANGED] Remote refs", out)
+		self.assertIn("[CHANGED] Updated main -> origin/main", out)
+		self.assertIn("[UNCHANGED] indev -> origin/indev", out)
+		out = self.tool("gup", answer="y\n")
+		self.assertIn("[UNCHANGED] Remote refs", out)
+		self.assertIn("[UNCHANGED] main -> origin/main", out)
+
 	def test_fast_forward_discovery_and_stash_preservation(self):
 		stash = self.stash()
 		(self.repo / "untracked").write_text("keep")
@@ -11,7 +25,7 @@ class GupTests(GitFixture):
 		self.advance_remote("indev", "remote-indev")
 		self.remote_branch("feature/new")
 		out = self.tool("gup")
-		self.assertIn("[CREATED] feature/new -> origin/feature/new", out)
+		self.assertIn("[CHANGED] Created feature/new -> origin/feature/new", out)
 		self.assertIn("stash(es) preserved", out)
 		for branch in ("main", "indev", "feature/new"):
 			self.assertEqual(self.git(self.repo, "rev-parse", branch), self.git(self.repo, "rev-parse", f"origin/{branch}"))
@@ -39,7 +53,7 @@ class GupTests(GitFixture):
 				before = self.snapshot()
 				out = self.tool("gup")
 				self.assertIn("Uncommitted tracked changes", out)
-				self.assertNotIn("[FETCHED]", out)
+				self.assertNotIn("Remote refs", out)
 				self.assertEqual(before, self.snapshot())
 
 	def test_local_ahead_and_divergence(self):
@@ -51,7 +65,7 @@ class GupTests(GitFixture):
 		indev = self.git(self.repo, "rev-parse", "indev")
 		self.advance_remote("indev", "remote-indev")
 		out = self.tool("gup", expected=1)
-		self.assertIn("[AHEAD]", out)
+		self.assertIn("[UNCHANGED] main -> origin/main (1 local commit(s) ahead)", out)
 		self.assertIn("diverged:", out)
 		self.assertEqual(main, self.git(self.repo, "rev-parse", "main"))
 		self.assertEqual(indev, self.git(self.repo, "rev-parse", "indev"))

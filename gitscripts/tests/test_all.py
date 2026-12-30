@@ -1,6 +1,7 @@
 import contextlib
 import io
 import os
+import re
 import subprocess
 import sys
 import tempfile
@@ -178,8 +179,17 @@ class GitFixture(unittest.TestCase):
 	def git(self, cwd, *args):
 		return self.command(cwd, "git", *args).strip()
 
-	def tool(self, name, cwd=None, answer=None, expected=0, launcher="bash"):
-		return self.command(cwd or self.scan, launcher, ROOT / name / name, answer=answer, expected=expected)
+	def assert_tool_labels(self, output):
+		allowed = {"CHANGED", "UNCHANGED", "INFO", "SKIP", "WARNING", "ERROR", "CANCELLED"}
+		labels = set(re.findall(r"^ {4}\[([^\]\n]+)\]", output, re.MULTILINE))
+		self.assertFalse(labels - allowed, f"Unexpected labels: {labels - allowed}")
+		self.assertNotIn("Current branch:", output)
+
+	def tool(self, name, cwd=None, answer=None, expected=0, launcher="bash", verbose=False):
+		args = ("--v",) if verbose else ()
+		out = self.command(cwd or self.scan, launcher, ROOT / name / name, *args, answer=answer, expected=expected)
+		self.assert_tool_labels(out)
+		return out
 
 	def commit(self, repo, name, content="test"):
 		path = repo / name
@@ -235,8 +245,15 @@ class SharedTests(GitFixture):
 					answer = "n\n" if name == "grs" else None
 					out = self.command(self.scan, "bash", name, answer=answer)
 					self.assertIn("repo space" if name != "grs" else "CANCELLED", out)
+					self.assert_tool_labels(out)
 				finally:
 					self.env["PATH"] = old_path
+
+	def test_verbose_logging_labels(self):
+		for name in ("gup", "grs", "gst"):
+			with self.subTest(tool=name):
+				out = self.tool(name, answer="n\n", verbose=True)
+				self.assertIn("[INFO] Scan . (depth 0)", out)
 
 	def test_depth_boundary_all_tools(self):
 		five = self.scan / "d1" / "d2" / "d3" / "d4" / "d5"
@@ -274,7 +291,7 @@ class SharedTests(GitFixture):
 			with self.subTest(tool=name):
 				out = self.tool(name, answer="y\n")
 				self.assertIn("Detached HEAD", out)
-				self.assertNotIn("[FETCHED]", out)
+				self.assertNotIn("Remote refs", out)
 				self.assertEqual(before, self.snapshot())
 		self.assertIn("Detached HEAD", self.tool("gst"))
 		self.assertEqual(before, self.snapshot())
@@ -286,7 +303,7 @@ class SharedTests(GitFixture):
 			with self.subTest(tool=name):
 				out = self.tool(name, cwd=empty, answer="y\n")
 				self.assertIn("Repositories processed: 0", out)
-				self.assertNotIn("[FETCHED]", out)
+				self.assertNotIn("Remote refs", out)
 				self.assertEqual(list(empty.iterdir()), [])
 
 

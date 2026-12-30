@@ -17,18 +17,18 @@ class GstTests(GitFixture):
 		(self.repo / "untracked").write_text("new")
 		before = self.snapshot()
 		out = self.tool("gst")
-		self.assertIn("[REMOTE ONLY] origin/feature/new", out)
-		self.assertIn("[REMOTE ONLY] origin/collision", out)
-		self.assertNotIn("[REMOTE ONLY] origin/alias-source", out)
-		self.assertNotIn("[REMOTE ONLY] origin/HEAD", out)
-		self.assertNotIn("[REMOTE ONLY] origin/indev", out)
+		self.assertIn("[INFO] Remote only: origin/feature/new", out)
+		self.assertIn("[INFO] Remote only: origin/collision", out)
+		self.assertNotIn("[INFO] Remote only: origin/alias-source", out)
+		self.assertNotIn("[INFO] Remote only: origin/HEAD", out)
+		self.assertNotIn("[INFO] Remote only: origin/indev", out)
 		self.assertNotIn("not-fetched", out)
 		self.assertIn("upstream branch missing", out)
-		self.assertIn("[WORKING TREE CHANGES]", out)
+		self.assertIn("[CHANGED] Working tree", out)
 		self.assertEqual(before, self.snapshot())
 		self.git(self.repo, "fetch")
 		before = self.snapshot()
-		self.assertIn("[REMOTE ONLY] origin/not-fetched", self.tool("gst"))
+		self.assertIn("[INFO] Remote only: origin/not-fetched", self.tool("gst"))
 		self.assertEqual(before, self.snapshot())
 
 	def test_ahead_behind_diverged_and_clean(self):
@@ -45,7 +45,13 @@ class GstTests(GitFixture):
 		self.advance_remote("diverged", "remote-diverged")
 		self.git(self.repo, "fetch")
 		out = self.tool("gst")
-		for label in ("[AHEAD: 1]", "[BEHIND: 1]", "[DIVERGED: 1 ahead, 1 behind]", "[UP TO DATE]", "[CLEAN]"):
+		for label in (
+			"[CHANGED] * main -> origin/main (1 ahead)",
+			"[CHANGED]   behind -> origin/behind (1 behind)",
+			"[CHANGED]   diverged -> origin/diverged (diverged: 1 ahead, 1 behind)",
+			"[UNCHANGED]   indev -> origin/indev",
+			"[UNCHANGED] Working tree"
+		):
 			self.assertIn(label, out)
 
 	def test_detached_head_and_corrupt_repository(self):

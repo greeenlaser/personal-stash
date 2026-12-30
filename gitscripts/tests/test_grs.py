@@ -17,6 +17,20 @@ class GrsTests(GitFixture):
 		(self.repo / "untracked").write_text("delete")
 		(self.repo / "cache").write_text("keep")
 
+	def test_changed_and_unchanged_output(self):
+		out = self.tool("grs", answer="y\n")
+		self.assertIn("[UNCHANGED] Remote refs", out)
+		self.assertIn("[UNCHANGED] main -> origin/main", out)
+		self.assertNotIn("[CHANGED]", out)
+		self.advance_remote("main", "incoming-change")
+		out = self.tool("grs", answer="y\n")
+		self.assertIn("[CHANGED] Remote refs", out)
+		self.assertIn("[CHANGED] Reset main -> origin/main", out)
+		self.assertIn("[UNCHANGED] indev -> origin/indev", out)
+		out = self.tool("grs", answer="y\n")
+		self.assertIn("[UNCHANGED] Remote refs", out)
+		self.assertIn("[UNCHANGED] main -> origin/main", out)
+
 	def test_confirmation_and_no_fetch_on_decline(self):
 		self.dirty_fixture()
 		self.advance_remote("main", "incoming")
@@ -30,9 +44,9 @@ class GrsTests(GitFixture):
 				self.assertIn("Reset repositories? [y/n]: ", out)
 				self.assertNotIn("(default: n)", out)
 				self.assertIn("[CANCELLED]", out)
-				self.assertNotIn("[FETCHED]", out)
+				self.assertNotIn("Remote refs", out)
 				if answer.startswith("Y"):
-					self.assertEqual(out.count("[INVALID]"), 5)
+					self.assertEqual(out.count("[WARNING] Enter y or n."), 5)
 				self.assertEqual(before, self.snapshot())
 
 	def test_clean_still_requires_confirmation(self):
@@ -103,8 +117,11 @@ class GrsTests(GitFixture):
 		self.git(nested, "init", "-b", "main")
 		self.commit(nested, "data")
 		out = self.tool("grs", answer="invalid\ny\n")
-		self.assertIn("[INVALID]", out)
-		self.assertIn("[CREATED] new/branch", out)
+		self.assertIn("[WARNING] Enter y or n.", out)
+		self.assertIn("[CHANGED] Reset tracked working tree", out)
+		self.assertIn("[CHANGED] Cleared 1 stash(es)", out)
+		self.assertIn("[CHANGED] Removed non-ignored untracked files", out)
+		self.assertIn("[CHANGED] Created new/branch", out)
 		self.assertIn("upstream branch missing", out)
 		self.assertEqual(self.git(self.repo, "rev-parse", "indev"), self.git(self.repo, "rev-parse", "origin/indev"))
 		self.assertEqual(self.git(self.repo, "rev-parse", "main"), self.git(self.repo, "rev-parse", "origin/main"))
@@ -143,7 +160,7 @@ class GrsTests(GitFixture):
 		before = self.snapshot()
 		out = self.tool("grs", answer="y\n", expected=1)
 		self.assertIn("Reset aborted", out)
-		self.assertNotIn("[FETCHED]", out)
+		self.assertNotIn("Remote refs", out)
 		self.assertEqual(before, self.snapshot())
 
 	def test_fetch_failure_prevents_reset_and_stash_clear(self):

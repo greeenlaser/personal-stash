@@ -73,6 +73,27 @@ def run(repo, verbose, label, message, *args):
 	return True
 
 
+def ref_state(repo):
+	result = git(repo, "for-each-ref", "--format=%(refname)%09%(objectname)%09%(symref)", read_only=True)
+	if result.returncode:
+		details(result)
+		raise RuntimeError("Cannot inspect refs")
+	return result.stdout
+
+
+def fetch_remotes(repo, verbose):
+	before = ref_state(repo)
+	result = git(repo, "fetch", "--all", "--prune")
+	if result.returncode:
+		log("ERROR", "Fetch failed")
+		details(result)
+		return False
+	log("CHANGED" if before != ref_state(repo) else "UNCHANGED", "Remote refs")
+	if verbose:
+		details(result)
+	return True
+
+
 def find_repositories(verbose, errors):
 	def on_error(error):
 		log("ERROR", f"Cannot scan {error.filename}: {error.strerror}")
@@ -87,7 +108,7 @@ def find_repositories(verbose, errors):
 		if depth >= MAX_DEPTH:
 			dirs.clear()
 		if verbose and not found:
-			log("SCAN", f"{root} (depth {depth})")
+			log("INFO", f"Scan {root} (depth {depth})")
 		if found:
 			yield root
 
@@ -194,7 +215,7 @@ def create_tracking_branches(repo, verbose, local_branches):
 		if any(ref.startswith(local_ref + "/") or local_ref.startswith(ref + "/") for ref in local):
 			log("WARNING", f"{name} conflicts with a local branch; skipped")
 			continue
-		if run(repo, verbose, "CREATED", f"{name} -> {short(upstream)}", "branch", "--track=direct", "--no-recurse-submodules", "--", name, upstream):
+		if run(repo, verbose, "CHANGED", f"Created {name} -> {short(upstream)}", "branch", "--track=direct", "--no-recurse-submodules", "--", name, upstream):
 			local[local_ref] = upstream
 		else:
 			failed = True
@@ -255,7 +276,7 @@ def confirm_reset():
 		if answer in ("", "n"):
 			log("CANCELLED", "No changes made.")
 			return False
-		log("INVALID", "Enter y or n.")
+		log("WARNING", "Enter y or n.")
 
 
 def preflight(repositories):
@@ -275,12 +296,12 @@ def preflight(repositories):
 			eligible.append(repo)
 			if reasons:
 				changed += 1
-				log("CHANGES", f"{repo} ({'; '.join(reasons)})")
+				log("CHANGED", f"{repo} ({'; '.join(reasons)})")
 			elif not unknown:
-				log("CLEAN", repo)
+				log("UNCHANGED", repo)
 			if unknown:
 				uncertain += 1
-				log("UNKNOWN", f"{repo} ({'; '.join(unknown)})")
+				log("WARNING", f"{repo} ({'; '.join(unknown)})")
 		except (OSError, RuntimeError, ValueError) as error:
 			log("ERROR", f"{repo}: {error}")
 			failed += 1
@@ -290,7 +311,7 @@ def preflight(repositories):
 	if skipped:
 		log("SKIP", f"{skipped} detached HEAD project(s) skipped.")
 	if uncertain:
-		log("UNKNOWN", f"{uncertain} project(s) with unknown branch status.")
+		log("WARNING", f"{uncertain} project(s) with unknown branch status.")
 	if failed:
 		log("ERROR", f"{failed} project(s) failed inspection. Reset aborted.")
 		return None, skipped
@@ -365,32 +386,64 @@ def process_repo(repo, verbose):
 	if not valid_head(repo):
 		return FAILED
 
-	if not run(repo, verbose, "FETCHED", "All remotes", "fetch", "--all", "--prune"):
+	if not fetch_remotes(repo, verbose):
 		return FAILED
 	local_branches = branches(repo)
-	if not run(repo, verbose, "RESET", "Tracked working tree", "reset", "--hard", "--no-recurse-submodules", "HEAD"):
+	status = git(repo, "status", "--porcelain", "--untracked-files=no", "--ignore-submodules=dirty", read_only=True)
+	stashes = git(repo, "stash", "list", "--format=%H", read_only=True)
+	if status.returncode or stashes.returncode:
+		log("ERROR", "Cannot inspect tracked changes or stashes")
+		details(status)
+		details(stashes)
 		return FAILED
-	if not run(repo, verbose, "CLEARED", "Stashes", "stash", "clear"):
-		return FAILED
+	if status.stdout:
+		if not run(repo, verbose, "CHANGED", "Reset tracked working tree", "reset", "--hard", "--no-recurse-submodules", "HEAD"):
+			return FAILED
+	else:
+		log("UNCHANGED", "Working tree")
+	if stashes.stdout:
+		if not run(repo, verbose, "CHANGED", f"Cleared {len(stashes.stdout.splitlines())} stash(es)", "stash", "clear"):
+			return FAILED
+	else:
+		log("UNCHANGED", "No stashes")
 
 	failed = False
 	for branch, upstream in local_branches:
 		if not upstream_available(repo, branch, upstream):
 			continue
 		name = f"{short(branch)} -> {short(upstream)}"
+		comparison = git(repo, "rev-list", "--left-right", "--count", f"{branch}...{upstream}", read_only=True)
+		if comparison.returncode:
+			log("ERROR", name)
+			details(comparison)
+			failed = True
+			continue
+		if comparison.stdout.split() == ["0", "0"]:
+			log("UNCHANGED", name)
+			continue
 		if branch == original:
 			# Only the checked-out branch owns this working tree.
-			if not run(repo, verbose, "RESET", name, "reset", "--hard", "--no-recurse-submodules", upstream):
+			if not run(repo, verbose, "CHANGED", f"Reset {name}", "reset", "--hard", "--no-recurse-submodules", upstream):
 				failed = True
 		else:
 			# Git refuses to force-update branches checked out in another worktree.
-			if not run(repo, verbose, "RESET", name, "branch", "--force", "--", short(branch), upstream):
+			if not run(repo, verbose, "CHANGED", f"Reset {name}", "branch", "--force", "--", short(branch), upstream):
 				failed = True
 	if not create_tracking_branches(repo, verbose, local_branches):
 		failed = True
-	log("PRESERVED", f"Current branch: {short(original)}")
-	if not run(repo, verbose, "CLEANED", "Non-ignored untracked files", "clean", "-fd"):
+	clean = git(repo, "clean", "-fd")
+	if clean.returncode:
+		log("ERROR", "Untracked file cleanup failed")
+		details(clean)
 		failed = True
+	else:
+		# Compare actual removal output, not untracked status (nested repos are protected).
+		if clean.stdout:
+			log("CHANGED", "Removed non-ignored untracked files")
+		else:
+			log("UNCHANGED", "No untracked files removed")
+		if verbose or clean.stderr:
+			details(clean)
 	return FAILED if failed else PROCESSED
 
 
