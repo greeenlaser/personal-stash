@@ -43,8 +43,8 @@ PROCESSED = 0
 FAILED = 1
 SKIPPED = 2
 MAX_DEPTH = 5
-FETCH_TTL = 60
-FETCH_TIMEOUT = 120
+FETCH_TTL = 300
+FETCH_TIMEOUT = 60
 
 
 class GitError(RuntimeError):
@@ -267,7 +267,7 @@ def parse_args():
 		description="GMan (Git Manager) manages the enclosing Git repository and recursively scans the current directory up to five directory levels deep.",
 		epilog=(
 			"Upstream checks:\n"
-			f"  Repository actions share a {FETCH_TTL}-second fetch cache; fetch timeout is {FETCH_TIMEOUT} seconds.\n"
+			f"  Repository actions share a 5-minute fetch cache; fetch timeout is {FETCH_TIMEOUT} seconds.\n"
 			"  Local changes are always checked fresh.\n"
 			"  Remote refs are refreshed when the cache is stale. No action pushes to a remote.\n"
 			"  Failed fetches block resets; status still shows local changes.\n\n"
