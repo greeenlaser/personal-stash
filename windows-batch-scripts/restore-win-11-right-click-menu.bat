@@ -2,10 +2,10 @@
 :: Check for Administrator privileges
 net session >nul 2>&1
 if %errorlevel% neq 0 (
-    echo This script requires administrator privileges.
-    echo Please run as administrator.
-    pause
-    exit /b
+	echo This script requires administrator privileges.
+	echo Please run as administrator.
+	pause
+	exit /b
 )
 
 echo Restoring Windows 11 right-click context menu...

@@ -34,7 +34,7 @@ for dir in \
     "$T_KM" \
     "$T_EH" \
     "$T_EE"; do
-    cp -f "$FILE" "$dir/"
+	cp -f "$FILE" "$dir/"
 done
 
 echo "Sync complete!"

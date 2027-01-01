@@ -1,0 +1,1501 @@
+#!/bin/sh
+""":"
+script="$0"
+case "$script" in
+	*/*) ;;
+	*)
+		if [ ! -f "$script" ]; then
+			script=$(command -v "$script") || exit 1
+		fi
+		;;
+esac
+script_dir=$(cd -- "$(dirname -- "$script")" && pwd -P) || exit 1
+script="$script_dir/$(basename -- "$script")"
+if command -v cygpath >/dev/null 2>&1; then
+	script=$(cygpath -aw "$script") || exit 1
+fi
+if [ -n "${MSYSTEM:-}" ] && command -v python >/dev/null 2>&1; then
+	exec python -u "$script" "$@"
+fi
+if command -v python3 >/dev/null 2>&1; then
+	exec python3 -u "$script" "$@"
+fi
+if command -v python >/dev/null 2>&1; then
+	exec python -u "$script" "$@"
+fi
+printf '%s\n' '[ERROR] Python 3 is required.' >&2
+exit 1
+":"""
+
+import argparse
+import ast
+import io
+import json
+import shlex
+import tomllib
+import tokenize
+from bisect import bisect_right
+import os
+import re
+import shutil
+import sys
+import tempfile
+import time
+import warnings
+from collections import Counter
+from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
+from pathlib import Path
+from threading import Lock
+
+
+TAB_WIDTH = 4
+WORKERS = min(32, os.cpu_count() or 1)
+STRICT_JSON_EXTENSIONS = {".json", ".vsconfig", ".slnf", ".code-profile", ".wspc", ".wrun"}
+JSONC_EXTENSIONS = {".jsonc", ".code-workspace", ".code-snippets"}
+JSON_IGNORE_SUFFIXES = tuple(".tfignore" + ext for ext in sorted(STRICT_JSON_EXTENSIONS))
+VSCODE_JSONC_NAMES = {
+	"settings.json", "tasks.json", "launch.json", "extensions.json",
+	"mcp.json", "keybindings.json", "argv.json", "profiles.json"
+}
+EXTENSIONS = {
+	".c", ".cc", ".cpp", ".cxx", ".c++",
+	".h", ".hh", ".hpp", ".hxx", ".h++",
+	".inl", ".ipp", ".tpp", ".tcc", ".ixx", ".cppm", ".ccm", ".cxxm", ".c++m", ".mpp",
+	".py", ".pyi", ".pyw",
+	".java", ".rs", ".zig",
+	".asm", ".s", ".inc", ".nasm", ".masm",
+	".bat", ".cmd", ".sh", ".bash", ".zsh", ".ksh", ".fish", ".command",
+	".ps1", ".psm1", ".psd1", ".lua", ".toml",
+	".kmake", ".cmake", ".mk", ".mak", ".make", ".makefile"
+} | STRICT_JSON_EXTENSIONS | JSONC_EXTENSIONS
+SPECIAL_NAMES = {
+	"cmakelists.txt":".cmake",
+	".vsconfig":".vsconfig",
+	"cppproperties.json":".jsonc", "cmakesettings.json":".jsonc",
+	"launch.vs.json":".jsonc", "tasks.vs.json":".jsonc",
+	"devcontainer.json":".jsonc", ".devcontainer.json":".jsonc",
+	"makefile":".mk", "gnumakefile":".mk",
+	".bashrc":".bash", ".bash_profile":".bash", ".bash_aliases":".bash",
+	".zshrc":".zsh", ".zshenv":".zsh", ".zprofile":".zsh",
+	".zlogin":".zsh", ".zlogout":".zsh", ".profile":".sh",
+	".kshrc":".ksh"
+}
+SHELL_EXTENSIONS = {".sh", ".bash", ".zsh", ".ksh", ".command"}
+INTERPRETERS = {
+	"sh":".sh", "dash":".sh", "bash":".bash", "zsh":".zsh",
+	"ksh":".ksh", "mksh":".ksh", "fish":".fish",
+	"python":".py", "python2":".py", "python3":".py", "lua":".lua", "luajit":".lua",
+	"pwsh":".ps1", "powershell":".ps1"
+}
+INDENTATION = re.compile(rb"^[ \t]+", re.MULTILINE)
+LOG_LOCK = Lock()
+
+# Source parsing is a structural safety check, not a lint pass. Isolate
+# warnings from the target source by filename; do not change warning
+# handling during parallel worker execution or suppress TF diagnostics.
+PYTHON_SOURCE = "<tf-python-source>"
+warnings.filterwarnings("ignore", module=r"^<tf-python-source>$")
+
+
+def log(label, message, enabled=True):
+	if not enabled:
+		return
+	with LOG_LOCK:
+		print(f"    [{label}] {message}", flush=True)
+
+
+# Detect the existing indentation unit before replacing spaces with tabs.
+# A two-space source block must become one tab, not half a four-column tab.
+VIM_WIDTH = re.compile(rb"\b(?:vi|vim|ex):[^\r\n]*?\b(?:sw|shiftwidth)=(\d+)")
+
+
+def source_indent_width(lines, protected, sample_rows=None):
+	# A declared indent width is more reliable than whitespace heuristics.
+	# Only inspect boundary comment rows, never evaluate modeline settings.
+	for i in sorted(set(range(min(5, len(lines)))) | set(range(max(0, len(lines)-5), len(lines)))):
+		if i in protected:
+			continue
+		line = lines[i].lstrip()
+		if not line.startswith((b"#", b"//", b"/*", b"--", b";", b"REM ", b"rem ")):
+			continue
+		hint = VIM_WIDTH.search(line)
+		if hint and 1 <= int(hint.group(1)) <= 8:
+			return int(hint.group(1))
+
+	widths = Counter()
+	starts = Counter()
+	previous = 0
+	for i, line in enumerate(lines):
+		if i in protected or (sample_rows is not None and i not in sample_rows):
+			continue
+		match = INDENTATION.match(line)
+		if not line[match.end() if match else 0:].strip():
+			continue
+		if not match:
+			previous = 0
+			continue
+		prefix = match.group()
+		if b"\t" in prefix:
+			# Existing tabs are already indentation units, not evidence of
+			# a particular number of spaces per unit.
+			previous = -1
+			continue
+		width = len(prefix)
+		widths[width] += 1
+		if previous == 0:
+			starts[width] += 1
+		previous = width
+
+	total = sum(widths.values())
+	if not total:
+		return TAB_WIDTH
+	aligned_four = sum(count for width, count in widths.items() if width % TAB_WIDTH == 0)
+	candidates = []
+	for unit in (2, 3):
+		aligned = sum(count for width, count in widths.items() if width % unit == 0)
+		# Require a visible first level and broadly consistent evidence.
+		# Isolated odd continuation columns must not redefine a file.
+		if not widths[unit] or aligned * 5 < total * 4:
+			continue
+		root_evidence = starts[unit] > starts[TAB_WIDTH] and starts[unit] * 2 >= sum(starts.values())
+		if root_evidence or (aligned - aligned_four) * 5 >= total:
+			candidates.append((aligned, starts[unit], unit))
+	return max(candidates)[2] if candidates else TAB_WIDTH
+
+
+def normalize(match, source_width):
+	width = len(match.group().expandtabs(source_width))
+	tabs = (width + source_width // 2) // source_width
+	return b"\t" * tabs
+
+
+def rewrite_lines(original, protected, levels=None, comment_levels=None, detect_width=True):
+	lines = original.splitlines(keepends=True)
+	source_width = source_indent_width(lines, protected, levels) if detect_width else TAB_WIDTH
+	for i, line in enumerate(lines):
+		if i in protected:
+			continue
+		match = INDENTATION.match(line)
+		if levels is not None and i in levels:
+			prefix = match.end() if match else 0
+			lines[i] = b"\t" * levels[i] + line[prefix:]
+		elif match:
+			if comment_levels and i in comment_levels:
+				indent = b"\t" * comment_levels[i]
+			else:
+				indent = normalize(match, source_width)
+			lines[i] = indent + line[match.end():]
+	return b"".join(lines)
+
+
+class LegacyPython(ValueError):
+	pass
+
+
+def legacy_print_script(original):
+	# A lone Python 3 typo is still an error. Repeated Python 2 print
+	# statements or an archival Python shebang establish legacy intent.
+	# Tokenization excludes examples inside comments and string literals.
+	count = 0
+	print_start = False
+	statement_start = True
+	try:
+		for tok in tokenize.tokenize(io.BytesIO(original).readline):
+			if tok.type == tokenize.COMMENT and tok.start[0] <= 25 and tok.start[1] == 0:
+				name = shebang_interpreter(tok.string.encode("utf-8"))
+				if name == "python" or (name and re.fullmatch(r"python2(?:\.\d+)?", name)):
+					return True
+			if tok.type in (tokenize.NEWLINE, tokenize.INDENT, tokenize.DEDENT):
+				statement_start = True
+				print_start = False
+				continue
+			if tok.type in (tokenize.ENCODING, tokenize.NL, tokenize.COMMENT):
+				continue
+			if print_start:
+				if tok.type in (tokenize.NAME, tokenize.NUMBER, tokenize.STRING) or tok.string == ">>":
+					count += 1
+					if count >= 2:
+						return True
+				print_start = False
+			if statement_start and tok.type == tokenize.NAME and tok.string == "print":
+				print_start = True
+			statement_start = False
+	except (tokenize.TokenError, SyntaxError, UnicodeError):
+		pass
+	return False
+
+
+def normalize_python(original):
+	# Deliberately skip explicit Python 2 scripts and clear legacy syntax
+	# in scripts with an unversioned Python shebang. Python 3 syntax
+	# failures otherwise remain errors, not a way to bypass validation.
+	interpreter = shebang_interpreter(original[:512].split(b"\n", 1)[0])
+	if interpreter and re.fullmatch(r"python2(?:\.\d+)?", interpreter):
+		raise LegacyPython("Python 2 is not supported")
+	# Python's indentation is syntax, not visual columns. Use the actual
+	# INDENT/DEDENT stack; a one-space block still becomes one tab.
+	try:
+		before = ast.parse(original, filename=PYTHON_SOURCE, type_comments=True)
+	except SyntaxError as error:
+		legacy_print = error.msg.startswith("Missing parentheses in call to 'print'")
+		legacy_octal = error.msg.startswith("leading zeros in decimal integer literals") and bool(
+			re.search(rb"(?m)^[ \t]*except [^:\n]+, [A-Za-z_][A-Za-z0-9_]*:", original))
+		if (interpreter == "python" and (legacy_print or legacy_octal)) or (
+			interpreter is None and legacy_print and legacy_print_script(original)):
+			raise LegacyPython("Legacy Python 2 syntax; Python 3 required") from None
+		raise
+	protected = set()
+	levels = {}
+	comments = {}
+	indent_depths = {b"": {0}}
+	string_starts = []
+	depth = 0
+	logical_start = True
+	for tok in tokenize.tokenize(io.BytesIO(original).readline):
+		kind = tokenize.tok_name[tok.type]
+		row = tok.start[0] - 1
+		if kind == "INDENT":
+			depth += 1
+			indent_depths.setdefault(tok.string.encode("ascii"), set()).add(depth)
+		elif kind == "DEDENT":
+			depth -= 1
+		elif kind in ("FSTRING_START", "TSTRING_START"):
+			string_starts.append(row)
+			if logical_start:
+				levels[row] = depth
+				logical_start = False
+		elif kind in ("FSTRING_END", "TSTRING_END"):
+			if string_starts:
+				start = string_starts.pop()
+				protected.update(range(start + 1, tok.end[0]))
+		elif kind == "STRING":
+			protected.update(range(row + 1, tok.end[0]))
+			if logical_start:
+				levels[row] = depth
+				logical_start = False
+		elif kind == "NEWLINE":
+			logical_start = True
+		elif kind == "COMMENT":
+			if logical_start:
+				comments[row] = tok.line[:tok.start[1]].encode("utf-8")
+		elif kind not in ("ENCODING", "NL", "ENDMARKER"):
+			if logical_start:
+				levels[row] = depth
+				logical_start = False
+
+	comment_levels = {}
+	for row, prefix in comments.items():
+		depths = indent_depths.get(prefix, ())
+		if len(depths) == 1:
+			comment_levels[row] = next(iter(depths))
+	updated = rewrite_lines(original, protected, levels, comment_levels)
+
+	# Covers unusual continuation alignment, f-strings and any other
+	# Python syntax or literal content the runtime can parse.
+	after = ast.parse(updated, filename=PYTHON_SOURCE, type_comments=True)
+	if ast.dump(before) != ast.dump(after):
+		raise ValueError("Python syntax tree would change")
+	return updated
+
+
+# Scan only lexical boundaries, not complete language grammars. A quote in
+# a comment does not open a literal, and a comment marker inside a literal
+# is just data. Regex searches avoid scanning ordinary code byte by byte.
+CPP_RAW = rb'(?<![A-Za-z0-9_])(?:u8|u|U|L)?R"(?P<cpp_delimiter>[^\x00-\x20()\\\x7f]{0,16})\('
+RUST_RAW = rb'(?<![A-Za-z0-9_])(?:br|cr|r)(?P<rust_hashes>#{0,255})"'
+# Consume C++ digit separators as part of numbers, not character literals.
+CPP_RAW_START = rb'(?<![A-Za-z0-9_])(?:u8|u|U|L)?R"'
+CPP_NUMBER = rb'(?<![A-Za-z0-9_])(?:[0-9]|\.[0-9])[A-Za-z0-9_\x27.]*'
+RUST_CHAR = rb"'(?:\\(?:u\{[^}\r\n]*\}|x[0-9a-fA-F]{2}|[^\r\n])|[^'\\\r\n\x80-\xff]|[\xc2-\xf4][\x80-\xbf]{1,3})'"
+LEXERS = {
+	"cpp": re.compile(CPP_RAW + rb'|' + CPP_RAW_START + rb'|//|/\*|' + CPP_NUMBER + rb'|["\x27]'),
+	"java": re.compile(rb'"""|//|/\*|["\x27]'),
+	"rust": re.compile(RUST_RAW + rb'|//|/\*|' + RUST_CHAR + rb'|"'),
+	"zig": re.compile(rb'\\\\|//|["\x27]'),
+	"asm": re.compile(CPP_RAW + rb'|' + CPP_RAW_START + rb'|//|/\*|[;#]|(?im:^[ \t]*COMMENT[ \t]+(?P<asm_comment>[^ \t\r\n]))|["\x27\x60]')
+}
+QUOTE_END = {
+	quote: re.compile(rb'\\[\s\S]|' + re.escape(quote))
+	for quote in (b'"', b"'", b'`', b'"""')
+}
+BLOCK_MARKER = re.compile(rb'/\*|\*/')
+CPP_SPLICE = re.compile(rb'\\[ \t]*\r?\n')
+
+
+def skip_line(data, position):
+	end = data.find(b"\n", position)
+	return len(data) if end < 0 else end + 1
+
+
+def skip_block(data, position, nested=False):
+	if not nested:
+		end = data.find(b"*/", position)
+		return len(data) if end < 0 else end + 2
+	depth = 1
+	for match in BLOCK_MARKER.finditer(data, position):
+		depth += 1 if match.group() == b"/*" else -1
+		if depth == 0:
+			return match.end()
+	return len(data)
+
+
+def skip_quote(data, position, quote):
+	for match in QUOTE_END[quote].finditer(data, position):
+		if match.group() == quote:
+			return match.end()
+	return len(data)
+
+
+def literal_lines(original, language, gas=False):
+	# Java Unicode escapes are translated even outside literals. When they
+	# could form a lexical delimiter, fail safely instead of guessing.
+	if language == "java":
+		for match in re.finditer(rb'\\u+([0-9a-fA-F]{4})', original):
+			if int(match[1], 16) in (10, 13, 34, 39, 42, 47, 92):
+				raise ValueError("Java Unicode escape may change literal boundaries")
+
+	lines = original.splitlines(keepends=True)
+	starts = []
+	offset = 0
+	for line in lines:
+		starts.append(offset)
+		offset += len(line)
+	protected = set()
+
+	def protect(start, end):
+		first = bisect_right(starts, start) - 1
+		last = bisect_right(starts, max(start, end - 1)) - 1
+		protected.update(range(first + 1, last + 1))
+
+	# C/C++ line splicing happens before tokenization. Scan a logical
+	# view and map literal spans back to the untouched physical bytes.
+	# Also leave the following prefix alone to preserve token separation.
+	data = original
+	logical_splices = []
+	physical_ends = []
+	removed = [0]
+	if language == "cpp":
+		chunks = []
+		start = 0
+		for splice in CPP_SPLICE.finditer(original):
+			chunks.append(original[start:splice.start()])
+			logical_splices.append(splice.start() - removed[-1])
+			physical_ends.append(splice.end())
+			removed.append(removed[-1] + splice.end() - splice.start())
+			protected.add(bisect_right(starts, splice.end()) - 1)
+			start = splice.end()
+		if chunks:
+			chunks.append(original[start:])
+			data = b"".join(chunks)
+
+	def physical(offset):
+		return offset + removed[bisect_right(logical_splices, offset)]
+
+	def logical(offset):
+		return offset - removed[bisect_right(physical_ends, offset)]
+
+	lexer = LEXERS[language]
+	position = 0
+	while position < len(data):
+		match = lexer.search(data, position)
+		if not match:
+			break
+		token = match.group()
+		position = match.end()
+		if token == b"//" or language == "asm" and token in (b";", b"#"):
+			position = skip_line(data, position)
+		elif token == b"/*":
+			position = skip_block(data, position, language == "rust")
+		elif language == "asm" and match.group("asm_comment") is not None:
+			end = data.find(match.group("asm_comment"), position)
+			position = len(data) if end < 0 else end + 1
+			protect(physical(match.start()), physical(position))
+		elif language == "zig" and token == b"\\\\":
+			# Zig's multiline text starts AFTER the two backslashes;
+			# its physical-line indentation is not literal content.
+			position = skip_line(data, position)
+		elif language in ("cpp", "asm") and match.group("cpp_delimiter") is not None:
+			# C++ raw-string payloads undo line splicing. Find their
+			# terminator in the original bytes, not the logical view.
+			terminator = b")" + match.group("cpp_delimiter") + b'"'
+			start = physical(match.start())
+			body = physical(position)
+			# A splice at the body boundary belongs to the raw payload;
+			# a splice within the delimiter is ambiguous/invalid.
+			opener = original[start:body]
+			quote = opener.find(b'"')
+			if quote >= 0 and CPP_SPLICE.search(opener[quote:opener.find(b"(",quote)+1]):
+				raise ValueError("C++ raw string delimiter crosses a line splice")
+			end = original.find(terminator, body)
+			end = len(original) if end < 0 else end + len(terminator)
+			protect(start, end)
+			position = logical(end)
+		elif language in ("cpp", "asm") and token.endswith(b'R"'):
+			raise ValueError("Invalid or incomplete C++ raw string delimiter")
+		elif language == "rust" and match.group("rust_hashes") is not None:
+			terminator = b'"' + match.group("rust_hashes")
+			end = data.find(terminator, position)
+			position = len(data) if end < 0 else end + len(terminator)
+			protect(physical(match.start()), physical(position))
+		elif token in QUOTE_END:
+			if language == "asm" and not gas and token in (b'"', b"'"):
+				# NASM/MASM ordinary quotes do not treat backslashes as
+				# escapes. Backtick strings and GAS strings do.
+				end = data.find(token, position)
+				position = len(data) if end < 0 else end + 1
+			else:
+				position = skip_quote(data, position, token)
+			protect(physical(match.start()), physical(position))
+	return protected
+
+
+# Physical-line guards for shell, fish, PowerShell and Windows Batch.
+# No language tools are executed; unsupported lexical constructs fail safely.
+
+
+_SCRIPT_SHELL_HEREDOC = re.compile(rb"""(?:'([^'\r\n]+)'|"([^"\\$`\r\n]+)"|\\([A-Za-z0-9_][A-Za-z0-9_.-]*)|([A-Za-z0-9_][A-Za-z0-9_.-]*))(?=$|[ \t;|&<>()])""")
+
+
+_SCRIPT_PARAMETER = re.compile(rb"\$\{[^{}'\"\x60\\\r\n$]+\}")
+
+
+# The common parameter forms have no nested quote state. For more complex
+# expansions, only accept a balanced region on the same physical line.
+# Do not interpret expansion operators or embedded commands.
+def _script_parameter_end(line, start, outer_quote=0, depth=0):
+	m = _SCRIPT_PARAMETER.match(line, start)
+	if m is not None:
+		return m.end()
+	if depth >= 32:
+		raise ValueError("Shell parameter expansion nesting is too deep")
+	quote = 0
+	i = start + 2
+	while i < len(line):
+		c = line[i]
+		if quote == 39:
+			if c == 39:
+				quote = 0
+			i += 1
+			continue
+		if c == 92:
+			if i + 1 == len(line):
+				break
+			i += 2
+			continue
+		if c == 96 or line[i:i+2] in (b"$(", b"$'"):
+			break
+		if line[i:i+2] == b"${":
+			i = _script_parameter_end(line, i, quote or outer_quote, depth+1)
+			continue
+		if quote:
+			if c == quote:
+				quote = 0
+			elif c == 125:
+				# Quote handling within a surrounding double-quoted
+				# parameter differs across shells. Keep ambiguous cases.
+				break
+			i += 1
+			continue
+		if c == 125:
+			return i + 1
+		if c == 123 or (c == 39 and outer_quote == 34):
+			break
+		if c in (34, 39):
+			quote = c
+		i += 1
+	raise ValueError("Shell parameter expansion may change quote boundaries")
+
+
+# Legacy backtick substitutions have their own escape rules. The surrounding
+# quote state is unchanged. Preserve all continuation rows, and refuse
+# heredocs inside backticks rather than guessing their boundaries.
+_SCRIPT_BACKTICK_END = re.compile(rb"\\[\s\S]|\x60")
+_SCRIPT_BACKTICK_HEREDOC = re.compile(rb"(?<!<)<<(?!<)|<{4,}")
+_SCRIPT_SH_INLINE_ANSI = re.compile(rb"\$'[^'\r\n]*'")
+
+
+def _script_ps_expression_end(line, start):
+	# Balance one physical line of simple method calls/expressions,
+	# including single-quoted arguments. Avoid parsing script blocks,
+	# pipelines, nested expandable strings and multiline expressions.
+	depth = 1
+	i = start + 2
+	while i < len(line):
+		c = line[i]
+		if c == 39:
+			i += 1
+			while i < len(line):
+				if line[i] == 39:
+					if line[i:i+2] == b"''":
+						i += 2
+						continue
+					break
+				i += 1
+			if i == len(line):
+				break
+		elif c == 40:
+			depth += 1
+			if depth > 32:
+				break
+		elif c == 41:
+			depth -= 1
+			if depth == 0:
+				return i + 1
+		elif c in b'{};|&"`#':
+			break
+		i += 1
+	raise ValueError("PowerShell nested interpolation is ambiguous")
+
+_SCRIPT_CONDITION_START = re.compile(rb"(?:^|[;|&(!{}]|(?:^|[ \t;|&()])(?:if|elif|while|until|then|do|else|!))[ \t]*$")
+
+
+def script_protected_lines(original: bytes, language: str, arithmetic_commands: bool=False) -> set[int]:
+	rows = original.splitlines(keepends=True)
+	if language == "batch":
+		return _script_batch_rows(rows)
+	if language == "powershell":
+		if any(mark in original for mark in ("‘".encode(), "’".encode(), "“".encode(), "”".encode())):
+			raise ValueError("PowerShell smart quotes require a Unicode lexer")
+		return _script_powershell_rows(rows)
+	if language in ("shell", "fish"):
+		return _script_shell_rows(rows, language == "fish", arithmetic_commands)
+	raise ValueError("Unsupported script language")
+
+
+def _script_row(raw):
+	if raw.endswith(b"\r\n"):
+		return raw[:-2]
+	if raw.endswith((b"\r", b"\n")):
+		return raw[:-1]
+	return raw
+
+
+def _script_shell_rows(rows, fish, arithmetic_commands):
+	protected = set()
+	# A lexical frame is [quote, closing separator, parenthesis depth,
+	# conditional test, backtick substitution].
+	# Command substitutions start independent shell syntax, even inside quotes.
+	frames = [[0, 0, 0, False, False]]
+	pending = []
+	continuation = False
+	next_word_start = True
+	# Arithmetic is opaque: count parentheses, never interpret operators.
+	# None means outside; zero means directly inside the outer (( ... )).
+	arithmetic_depth = None
+	arithmetic_expansion = False
+	for row, raw in enumerate(rows):
+		line = _script_row(raw)
+		if pending and arithmetic_depth is None and not continuation and len(frames) == pending[0][3] and not frames[-1][0] and not frames[-1][4]:
+			protected.add(row)
+			delimiter, strip_tabs, unquoted, _ = pending[0]
+			if unquoted and (len(line)-len(line.rstrip(b"\\"))) % 2:
+				# An unquoted heredoc joins backslash-newline before delimiter
+				# recognition; a physical delimiter may not end the body.
+				raise ValueError("Shell unquoted heredoc contains a line splice")
+			if (line.lstrip(b"\t") if strip_tabs else line) == delimiter:
+				pending.pop(0)
+			continue
+		if arithmetic_depth is not None or continuation or len(frames) > 1 or frames[-1][0] or frames[-1][3] or frames[-1][4]:
+			protected.add(row)
+		word_start = next_word_start if continuation else not frames[-1][0]
+		continuation = False
+		i = 0
+		while i < len(line):
+			c = line[i]
+			if arithmetic_depth is not None:
+				# Only balance delimiters, and protect all continuation rows.
+				# Nested command substitution or quotes can conceal a close;
+				# keep such unusual files unchanged rather than parse them.
+				if c==92 and i+1==len(line):
+					# An escaped physical newline is part of the arithmetic region.
+					i+=1
+					continue
+				if c in b"'\"`\\" or (line[i:i+2]==b"$(" and line[i:i+3]!=b"$(("):
+					raise ValueError("Shell arithmetic contains ambiguous quoting or substitution")
+				if line[i:i+2]==b"${":
+					expansion=_SCRIPT_PARAMETER.match(line,i)
+					if expansion is None:
+						raise ValueError("Shell arithmetic contains ambiguous parameter expansion")
+					i=expansion.end()
+					continue
+				if arithmetic_expansion and c==59:
+					raise ValueError("Shell arithmetic expansion contains ambiguous command syntax")
+				if c==40:
+					arithmetic_depth+=1
+				elif c==41:
+					if arithmetic_depth==0:
+						if line[i:i+2]!=b"))":
+							raise ValueError("Unbalanced shell arithmetic command")
+						arithmetic_depth=None
+						i+=2
+						word_start=False
+						continue
+					arithmetic_depth-=1
+				i+=1
+				continue
+			frame = frames[-1]
+			if frame[4]:
+				end = len(line)
+				for match in _SCRIPT_BACKTICK_END.finditer(line, i):
+					if match.group() == b"`":
+						end = match.start()
+						frame[4] = False
+						break
+				if _SCRIPT_BACKTICK_HEREDOC.search(line, i, end) or (frame[4] and line[i:end].endswith(b"<\\")):
+					raise ValueError("Shell heredoc inside backtick substitution is ambiguous")
+				i = end + 1 if not frame[4] else end
+				word_start = False
+				continue
+			quote = frame[0]
+			if quote == 256: # Bash ANSI-C quote ($'...')
+				if c == 92:
+					i += 2
+					continue
+				if c == 39:
+					frame[0] = 0
+				i += 1
+				continue
+			# Fish's single-quoted strings allow escaped quote/backslash;
+			# POSIX single-quoted strings do not.
+			if quote == 39:
+				if fish and c == 92 and i + 1 < len(line) and line[i+1] in (39, 92):
+					i += 2
+					continue
+				if c == 39:
+					frame[0] = 0
+				i += 1
+				continue
+			if c == 92:
+				if i + 1 == len(line):
+					if i and line[i-1] in b"<>$":
+						raise ValueError("Shell operator crosses a line splice")
+					continuation = True
+					i += 1
+					continue
+				i += 2
+				word_start = False
+				continue
+			if not fish and not quote and line[i:i+2] == b"$'":
+				if not arithmetic_commands:
+					# Older /bin/sh treats $'...' as a dollar followed
+					# by a normal single quote. Inline forms with the
+					# same closing quote are safe in either dialect.
+					match = _SCRIPT_SH_INLINE_ANSI.match(line, i)
+					if match is None:
+						raise ValueError("Shell ANSI-C quote requires a Bash-family script")
+					body = match.group()[:-1]
+					if (len(body)-len(body.rstrip(b"\\"))) % 2:
+						raise ValueError("Shell ANSI-C quote requires a Bash-family script")
+					i = match.end()
+					word_start = False
+					continue
+				frame[0] = 256
+				word_start = False
+				i += 2
+				continue
+			if not fish and c == 96:
+				frame[4] = True
+				i += 1
+				continue
+			if not fish and c == 36 and line[i:i+2] == b"${":
+				i = _script_parameter_end(line, i, quote)
+				word_start = False
+				continue
+			if not fish and line[i:i+2] == b"$(":
+				if line[i:i+3] == b"$((":
+					arithmetic_depth=0
+					arithmetic_expansion=True
+					i+=3
+					word_start=False
+					continue
+				frames.append([0, 41, 1, False, False])
+				i += 2
+				word_start = True
+				continue
+			if quote:
+				if fish and line[i:i+2] == b"$(":
+					raise ValueError("Fish nested quoted substitution is ambiguous")
+				if c == quote:
+					frame[0] = 0
+				word_start = False
+				i += 1
+				continue
+			if c == 35 and word_start:
+				break
+			if c in (34, 39):
+				frame[0] = c
+				word_start = False
+				i += 1
+				continue
+			# Grouped expressions in [[ ... ]] are not arithmetic commands.
+			# Retain the normal quote/substitution scan inside the test.
+			if not fish and not frame[3] and word_start and line[i:i+2] == b"[[" and line[i+2:i+3] in (b" ", b"\t", b"") and _SCRIPT_CONDITION_START.search(line[:i]):
+				frame[3] = True
+				i += 2
+				word_start = True
+				continue
+			if frame[3] and word_start and line[i:i+2] == b"]]" and line[i+2:i+3] in (b" ", b"\t", b";", b")", b"&", b"|", b""):
+				frame[3] = False
+				i += 2
+				word_start = False
+				continue
+			if frame[3]:
+				if line[i:i+2] in (b"<<", b"<(", b">("):
+					raise ValueError("Shell redirection or process substitution inside conditional test is ambiguous")
+				word_start = c in b" \t;|&<>()"
+				i += 1
+				continue
+			if not fish and len(frames) > 1 and word_start and re.match(rb"case(?:$|[ \t])", line[i:]):
+				raise ValueError("Shell case pattern inside command substitution is ambiguous")
+			if not fish and line[i:i+2] in (b"<(", b">("):
+				frames.append([0, 41, 1, False, False])
+				i += 2
+				word_start = True
+				continue
+			if not fish and line[i:i+3] == b"<<<":
+				i += 3
+				word_start = True
+				continue
+			if not fish and line[i:i+2] == b"<<":
+				j = i + 2
+				strip_tabs = line[j:j+1] == b"-"
+				if strip_tabs:
+					j += 1
+				while j < len(line) and line[j] in (32, 9):
+					j += 1
+				match = _SCRIPT_SHELL_HEREDOC.match(line, j)
+				if match is None:
+					raise ValueError("Unsupported shell heredoc delimiter")
+				delimiter = next(g for g in match.groups() if g is not None)
+				if len(frames) != 1 and (len(frames) != 2 or frame[2] != 1 or pending or line[match.end():].strip()):
+					raise ValueError("Shell heredoc in nested substitution is ambiguous")
+				pending.append((delimiter, strip_tabs, match.group(4) is not None, len(frames)))
+				i = match.end()
+				word_start = False
+				continue
+			if fish and c == 40:
+				frames.append([0, 41, 1, False, False])
+				i += 1
+				word_start = True
+				continue
+			if not fish and line[i:i+2]==b"((" and word_start:
+				if not arithmetic_commands:
+					# In POSIX sh or an unknown dialect this may instead be
+					# two nested subshells, potentially containing a heredoc.
+					raise ValueError("Shell arithmetic command requires a Bash-family script")
+				arithmetic_depth=0
+				arithmetic_expansion=False
+				i+=2
+				word_start=False
+				continue
+			if c == 40 and len(frames) > 1:
+				frame[2] += 1
+			elif c == 41 and len(frames) > 1:
+				frame[2] -= 1
+				if frame[2] == 0:
+					frames.pop()
+					word_start = False
+					i += 1
+					continue
+			word_start = c in b" \t;|&<>()"
+			i += 1
+		next_word_start = word_start
+	if arithmetic_depth is not None or pending or len(frames) != 1 or frames[0][0] or frames[0][3] or frames[0][4] or continuation:
+		raise ValueError("Unterminated shell literal, heredoc, substitution or continuation")
+	return protected
+
+
+def _script_powershell_rows(rows):
+	protected = set()
+	quote = 0
+	here = None
+	comment = False
+	continuation = False
+	for row, raw in enumerate(rows):
+		line = _script_row(raw)
+		i = 0
+		if here is not None:
+			protected.add(row)
+			if not line.startswith(here):
+				continue
+			i = len(here)
+			remainder = line[i:].strip(b" \t")
+			if remainder and remainder[0] not in b"|#);,]}":
+				raise ValueError("Unsupported code after PowerShell here-string terminator")
+			here = None
+		if quote or comment or continuation:
+			protected.add(row)
+		continuation = False
+		while i < len(line):
+			c = line[i]
+			if comment:
+				end = line.find(b"#>", i)
+				if end < 0:
+					break
+				i = end + 2
+				comment = False
+				continue
+			if c == 96 and quote != 39:
+				if i + 1 == len(line):
+					continuation = True
+				i += 2
+				continue
+			if quote:
+				if quote == 34 and line[i:i+2] == b"$(":
+					i = _script_ps_expression_end(line, i)
+					continue
+				if c == quote:
+					if i+1 < len(line) and line[i+1] == c:
+						i += 2
+						continue
+					quote = 0
+				i += 1
+				continue
+			if line[i:i+2] == b"<#":
+				comment = True
+				i += 2
+				continue
+			if c == 35:
+				if i and line[i-1] not in b" 	;|&(){}":
+					raise ValueError("PowerShell hash may be an unquoted literal")
+				break
+			if line[i:i+2] in (b'@"', b"@'"):
+				if line[i+2:].strip(b" \t"):
+					raise ValueError("Invalid PowerShell here-string opener")
+				here = bytes((line[i+1],)) + b"@"
+				break
+			if c in (34, 39):
+				quote = c
+			i += 1
+	if quote or here is not None or comment or continuation:
+		raise ValueError("Unterminated PowerShell string, comment or continuation")
+	return protected
+
+
+def _script_batch_rows(rows):
+	protected = set()
+	continuation = False
+	for row, raw in enumerate(rows):
+		line = _script_row(raw)
+		trimmed = line.lstrip(b" \t")
+		if continuation or trimmed.startswith(b":") or re.match(rb"(?i)@?rem(?:$|[ \t])", trimmed):
+			protected.add(row)
+		# Protect the complete continuation, including alignment whitespace.
+		# Odd terminal carets may escape the following physical newline.
+		carets = len(line) - len(line.rstrip(b"^"))
+		continuation = carets % 2 == 1
+	if continuation:
+		raise ValueError("Unterminated Batch continuation")
+	return protected
+
+_BUILD_LONG_OPEN = re.compile(rb'\[(=*)\[')
+_BUILD_EOL = re.compile(rb'\r\n|\n|\r')
+
+
+def build_protected_lines(original: bytes, language: str) -> set[int]:
+	"""Keep physical rows whose leading bytes are part of opaque payloads."""
+	if language not in ("lua", "cmake", "kmake"):
+		raise ValueError("Unsupported build language")
+	lines = original.splitlines(keepends=True)
+	starts = []
+	offset = 0
+	for line in lines:
+		starts.append(offset)
+		offset += len(line)
+	protected = set()
+	size = len(original)
+
+	def protect(start, end):
+		first = bisect_right(starts, start) - 1
+		last = bisect_right(starts, max(start, end - 1)) - 1
+		protected.update(range(first + 1, last + 1))
+
+	def skip_comment(start):
+		end = _BUILD_EOL.search(original, start)
+		return size if end is None else end.end()
+
+	def bracket(start):
+		match = _BUILD_LONG_OPEN.match(original, start)
+		if match is None:
+			return None
+		closer = b"]" + match[1] + b"]"
+		end = original.find(closer, match.end())
+		if end < 0:
+			raise ValueError(f"Unclosed {language} long bracket")
+		return end + len(closer)
+
+	def quote(start):
+		delimiter = original[start]
+		i = start + 1
+		while i < size:
+			c = original[i]
+			if c == delimiter:
+				return i + 1
+			if c == 92:  # Backslash escape.
+				if i + 1 >= size:
+					break
+				next_byte = original[i + 1]
+				if next_byte in (10, 13):
+					if language == "kmake":
+						raise ValueError("KalaMake quoted values cannot cross rows")
+					i += 2
+					if next_byte == 13 and i < size and original[i] == 10:
+						i += 1
+					continue
+				if language == "lua" and next_byte == 122:  # Lua \z skips whitespace.
+					i += 2
+					while i < size and original[i] in b" \t\r\n\v\f":
+						i += 1
+					continue
+				i += 2
+				continue
+			if c in (10, 13) and language != "cmake":
+				raise ValueError(f"Unescaped newline in {language} quoted value")
+			i += 1
+		raise ValueError(f"Unclosed {language} quoted value")
+
+	i = 0
+	token_start = True
+	while i < size:
+		c = original[i]
+		if language == "lua" and original.startswith(b"--", i):
+			end = bracket(i + 2)
+			if end is None:
+				i = skip_comment(i)
+			else:
+				protect(i, end)
+				i = end
+			token_start = True
+			continue
+		if language == "cmake" and c == 35:
+			end = bracket(i + 1)
+			if end is None:
+				i = skip_comment(i)
+			else:
+				protect(i, end)
+				i = end
+			token_start = True
+			continue
+		if language == "kmake" and token_start and original.startswith(b"//", i):
+			i = skip_comment(i)
+			token_start = True
+			continue
+		if c == 91 and (language == "lua" or (language == "cmake" and token_start)):
+			end = bracket(i)
+			if end is not None:
+				protect(i, end)
+				i = end
+				token_start = False
+				continue
+		if c == 34 or (language == "lua" and c == 39):
+			end = quote(i)
+			protect(i, end)
+			i = end
+			token_start = False
+			continue
+		if language == "cmake" and c == 92:
+			if i + 1 >= size:
+				raise ValueError("Incomplete CMake escape")
+			end = _BUILD_EOL.match(original, i + 1)
+			if end:
+				# A continuation outside quotes can make the next
+				# row's indentation part of an unquoted argument.
+				row = bisect_right(starts, end.end()) - 1
+				if end.end() < size:
+					protected.add(row)
+				i = end.end()
+			else:
+				i += 2
+			token_start = False
+			continue
+		token_start = c in b" \t\r\n\v\f" or (language == "cmake" and c in b"()")
+		i += 1
+	return protected
+
+# Conservative Make indentation eligibility for tf.
+#
+# GNU Make interprets a recipe prefix (normally a tab) differently from spaces.
+# The parser does not run Make or expand variables. Therefore the only safe
+# normalization here is indentation of literal top-level Make comments in a
+# preamble whose rule context is still known to be empty. Every non-comment row,
+# including whitespace-only rows, remains byte-identical. After any potentially
+# context-changing directive/rule, expansion, continuation or definition, preserve
+# all remaining rows: includes, conditionals and generated rules can hide the
+# actual recipe context. This is intentionally narrower than a general formatter.
+
+
+
+
+# A simple literal assignment before any rule cannot start a recipe context.
+# Permit only an ordinary variable name and a literal, non-continued value.
+# Colons here occur only as part of :=, ::=, or :::= assignment operators.
+_SIMPLE_ASSIGNMENT = re.compile(rb"[ \t]*([A-Za-z_][A-Za-z0-9_]*)[ \t]*(?:::{1,2}=|:=|\+=|\?=|=)[ \t]*[^$\\]*\Z")
+_CONTEXT_NAMES = {
+	b"define", b"endef", b"ifeq", b"ifneq", b"ifdef", b"ifndef", b"else", b"endif",
+	b"include", b"sinclude", b"override", b"export", b"unexport", b"private", b"undefine", b"load",
+	b"MAKEFLAGS", b"MFLAGS", b"MAKEFILES",
+}
+
+
+def make_protected_lines(original: bytes) -> set[int]:
+	"""Return zero-based physical row indices that tf must not rewrite.
+
+	Only a leading-whitespace comment in a statically established preamble is
+	eligible. All recipes, directives, ordinary assignments, target rows,
+	defines and continuations (including their whitespace) are preserved.
+	An explicit .RECIPEPREFIX mention conservatively disables this formatter
+	for the entire file rather than attempting to evaluate custom prefixes.
+	"""
+	lines = original.splitlines(keepends=True)
+	protected = set(range(len(lines)))
+	# This reserved Make variable may be assigned with unusual operators,
+	# override/export or a computed value. Do not guess its active prefix.
+	if b".RECIPEPREFIX" in original:
+		return protected
+
+	# Mixed CR-only/newline conventions, BOMs and binary contents are not a
+	# portable Make lexical stream. Nothing is eligible for normalization.
+	if b"\x00" in original or original.startswith(b"\xef\xbb\xbf") or b"\r" in original.replace(b"\r\n", b""):
+		return protected
+
+	for row, line in enumerate(lines):
+		body = line.rstrip(b"\r\n")
+		# Preserve all of a physical continuation, including the first row.
+		# Once seen, stop inferring context: Make dialect/recipe/backslash
+		# semantics determine which later rows are really separate syntax.
+		if body.rstrip(b" \t").endswith(b"\\"):
+			break
+		stripped = body.lstrip(b" \t")
+		if not stripped:
+			continue
+		if stripped.startswith(b"#"):
+			if len(stripped) != len(body):
+				protected.discard(row)
+			continue
+		assignment = _SIMPLE_ASSIGNMENT.fullmatch(body)
+		if assignment and assignment.group(1) not in _CONTEXT_NAMES:
+			continue
+		# Unknown syntax can start a rule (including one produced by an
+		# expansion) or change recipe context. Never turn its following
+		# space-indented comments or blank lines into shell recipe rows.
+		break
+
+	return protected
+
+
+def shebang_interpreter(first):
+	if not first.startswith(b"#!"):
+		return None
+	try:
+		parts = shlex.split(first[2:].decode("ascii"))
+	except (ValueError, UnicodeError):
+		return None
+	if not parts:
+		return None
+	name = parts[0].rsplit("/", 1)[-1].lower()
+	if name == "env":
+		parts = parts[1:]
+		if parts and parts[0] == "-S":
+			parts = parts[1:]
+		if not parts:
+			return None
+		name = parts[0].rsplit("/", 1)[-1].lower()
+	return name
+
+
+def source_extension(path):
+	name = path.name.lower()
+	if name in SPECIAL_NAMES:
+		return SPECIAL_NAMES[name]
+	if path.parent.name.lower() == ".vscode" and name in VSCODE_JSONC_NAMES:
+		return ".jsonc"
+	if path.parent.name.lower() == "properties" and name == "launchsettings.json":
+		return ".jsonc"
+	extension = path.suffix.lower()
+	if extension in EXTENSIONS:
+		return extension
+	# Unrelated extensions (especially YAML/MD/TXT) stay untouched.
+	# Recognize executable scripts by an unambiguous shebang only
+	# if they have no extension.
+	if extension or path.is_symlink() or not path.is_file():
+		return None
+	try:
+		with path.open("rb") as file:
+			first = file.readline(512)
+	except OSError:
+		return None
+	name = shebang_interpreter(first)
+	if name and re.fullmatch(r"python[23]\.\d+", name):
+		return ".py"
+	return INTERPRETERS.get(name)
+
+
+# JSONC comments and trailing commas are masked only in a temporary
+# validation view. The written source keeps its original tokens.
+JSONC_EVENT = re.compile(rb'"|//|/\*|[{}\[\],:]')
+JSONC_STRING = re.compile(rb'"(?:\\[\s\S]|[^"\\])*"')
+JSONC_LINE_END = re.compile(rb'[\r\n]')
+JSONC_COMMENT_MASK = bytes(i if i in (10, 13) else 32 for i in range(256))
+
+
+def jsonc_view(original):
+	original.decode("utf-8-sig")
+	masked = bytearray(original)
+	protected = set()
+	starts = None
+	position = 0
+	previous = None
+	trailing_comma = None
+	while match := JSONC_EVENT.search(original, position):
+		start = match.start()
+		if original[position:start].strip(b" \t\r\n"):
+			previous = b"value"
+			trailing_comma = None
+		token = match.group()
+		position = match.end()
+		if token == b'"':
+			string = JSONC_STRING.match(original, start)
+			if string is None:
+				raise ValueError("Unclosed JSONC string")
+			position = string.end()
+			previous = b"value"
+			trailing_comma = None
+			continue
+		if token in (b"//", b"/*"):
+			if token == b"//":
+				end = JSONC_LINE_END.search(original, position)
+				position = len(original) if end is None else end.start()
+			else:
+				end = original.find(b"*/", position)
+				if end < 0:
+					raise ValueError("Unclosed JSONC block comment")
+				position = end + 2
+				if starts is None:
+					starts = []
+					offset = 0
+					for line in original.splitlines(keepends=True):
+						starts.append(offset)
+						offset += len(line)
+				first = bisect_right(starts, start) - 1
+				last = bisect_right(starts, position - 1) - 1
+				protected.update(range(first + 1, last + 1))
+			masked[start:position] = original[start:position].translate(JSONC_COMMENT_MASK)
+			continue
+		if token in (b"}", b"]") and trailing_comma is not None:
+			masked[trailing_comma] = 32
+		# Do not hide stray/repeated commas, or a comma instead of a value.
+		trailing_comma = start if token == b"," and previous in (b"value", b"}", b"]") else None
+		previous = token
+	return bytes(masked), protected
+
+
+def normalize_json(original, comments=False):
+	# A valid JSON string cannot extend over physical lines. Preserve
+	# duplicate keys and numeric token distinctions in the comparison.
+	def invalid_constant(value):
+		raise ValueError(f"Invalid JSON constant: {value}")
+
+	def parse(data):
+		return json.loads(data, object_pairs_hook=tuple,
+			parse_float=lambda value: ("number", value),
+			parse_constant=invalid_constant)
+
+	data, protected = jsonc_view(original) if comments else (original, set())
+	before = parse(data)
+	updated = rewrite_lines(original, protected)
+	if parse(jsonc_view(updated)[0] if comments else updated) != before:
+		raise ValueError("JSON data would change")
+	return updated
+
+TOML_TOKEN = re.compile(rb"""'''|""" + b'"""' + rb"""|["'#]""")
+TOML_BASIC_END = re.compile(rb'\\[\s\S]|"{3,5}')
+TOML_LITERAL_END = re.compile(rb"'{3,5}")
+
+
+def toml_protected_lines(original):
+	starts = []
+	offset = 0
+	for line in original.splitlines(keepends=True):
+		starts.append(offset)
+		offset += len(line)
+	protected = set()
+	position = 0
+	while position < len(original):
+		match = TOML_TOKEN.search(original, position)
+		if match is None:
+			break
+		token = match.group()
+		position = match.end()
+		if token == b"#":
+			position = skip_line(original, position)
+			continue
+		if token == b'"':
+			position = skip_quote(original, position, token)
+			continue
+		if token == b"'":
+			end = original.find(token, position)
+			position = len(original) if end < 0 else end + 1
+			continue
+		if token == b'"""':
+			for closer in TOML_BASIC_END.finditer(original, position):
+				if closer.group().startswith(b'"'):
+					position = closer.end()
+					break
+			else:
+				raise ValueError("Unclosed TOML multiline basic string")
+		else:
+			closer = TOML_LITERAL_END.search(original, position)
+			if not closer:
+				raise ValueError("Unclosed TOML multiline literal string")
+			position = closer.end()
+		first = bisect_right(starts, match.start()) - 1
+		last = bisect_right(starts, position - 1) - 1
+		protected.update(range(first + 1, last + 1))
+	return protected
+
+
+def normalize_toml(original):
+	def parse(data):
+		# Compare float spellings, including nan, without NaN != NaN.
+		return tomllib.loads(data.decode("utf-8"), parse_float=lambda value: ("float", value))
+
+	before = parse(original)
+	updated = rewrite_lines(original, toml_protected_lines(original))
+	if parse(updated) != before:
+		raise ValueError("TOML data would change")
+	return updated
+
+
+def normalize_source(original, extension):
+	if extension in (".py", ".pyi", ".pyw"):
+		return normalize_python(original)
+	if extension in SHELL_EXTENSIONS and original.startswith(b"#!") and original.split(b"\n",2)[1:2] in ([b'""":"'],[b'""":"\r']):
+		# The tf/gman shell-Python launcher is a Python multiline literal.
+		# Preserve its shell header, then use Python's syntax guard.
+		return normalize_python(original)
+	# Tekst deliberately creates zero-byte run-profile drafts.
+	if extension == ".wrun" and not original:
+		return original
+	if extension in STRICT_JSON_EXTENSIONS:
+		return normalize_json(original)
+	if extension in JSONC_EXTENSIONS:
+		return normalize_json(original, comments=True)
+	if extension == ".toml":
+		return normalize_toml(original)
+	if extension in SHELL_EXTENSIONS:
+		first_line=original.split(b"\n",1)[0]
+		bash_family=extension in (".bash",".zsh",".ksh") or bool(re.search(
+			rb"^#![^\r\n]*(?:/|[ \t])(?:bash|zsh|ksh|mksh)(?:[ \t\r]|$)",first_line))
+		return rewrite_lines(original, script_protected_lines(original, "shell", bash_family))
+	if extension == ".fish":
+		return rewrite_lines(original, script_protected_lines(original, "fish"))
+	if extension in (".ps1", ".psm1", ".psd1"):
+		return rewrite_lines(original, script_protected_lines(original, "powershell"))
+	if extension in (".bat", ".cmd"):
+		return rewrite_lines(original, script_protected_lines(original, "batch"))
+	if extension in (".lua", ".cmake", ".kmake"):
+		return rewrite_lines(original, build_protected_lines(original, extension[1:]))
+	if extension in (".mk", ".mak", ".make", ".makefile"):
+		return rewrite_lines(original, make_protected_lines(original), detect_width=False)
+	language = {
+		".java": "java", ".rs": "rust", ".zig": "zig",
+		".asm": "asm", ".s": "asm", ".inc": "asm", ".nasm": "asm", ".masm": "asm"
+	}.get(extension, "cpp")
+	return rewrite_lines(original, literal_lines(original, language, gas=extension==".s"))
+
+def replace_file(path, contents):
+	temporary = None
+	try:
+		with tempfile.NamedTemporaryFile(dir=path.parent, delete=False) as file:
+			temporary = Path(file.name)
+			file.write(contents)
+
+		shutil.copymode(path, temporary)
+		os.replace(temporary, path)
+	finally:
+		if temporary is not None:
+			temporary.unlink(missing_ok=True)
+
+
+# Standalone comment directives are deliberately recognized before parsing:
+# users can opt out even when a file contains unsupported lexical syntax.
+# JSON has no comment syntax; the filename suffix covers immutable JSON.
+IGNORE_COMMENT_START = rb"^(?:\xef\xbb\xbf)?[ \t]*"
+IGNORE_COMMENT_END = rb"[ \t]*\r?$"
+IGNORE_WORD = rb"[ \t]*tfignore"
+IGNORE_HASH = rb"\#" + IGNORE_WORD
+IGNORE_SLASH = rb"//" + IGNORE_WORD
+IGNORE_C_BLOCK = rb"/\*" + IGNORE_WORD + rb"[ \t]*\*/"
+IGNORE_LUA = rb"--" + IGNORE_WORD
+IGNORE_LUA_BLOCK = rb"--\[\[" + IGNORE_WORD + rb"[ \t]*\]\]"
+IGNORE_BAT = rb"(?:@?(?i:rem)[ \t]+|::)" + IGNORE_WORD
+IGNORE_PS_BLOCK = rb"<\#" + IGNORE_WORD + rb"[ \t]*\#>"
+
+
+def ignore_pattern(*comments):
+	return re.compile(IGNORE_COMMENT_START + rb"(?:" + rb"|".join(comments) + rb")" + IGNORE_COMMENT_END, re.MULTILINE)
+
+
+IGNORE_PATTERNS = {
+	"hash": ignore_pattern(IGNORE_HASH),
+	"slash": ignore_pattern(IGNORE_SLASH),
+	"c": ignore_pattern(IGNORE_SLASH, IGNORE_C_BLOCK),
+	"lua": ignore_pattern(IGNORE_LUA, IGNORE_LUA_BLOCK),
+	"batch": ignore_pattern(IGNORE_BAT),
+	"powershell": ignore_pattern(IGNORE_HASH, IGNORE_PS_BLOCK),
+	"asm": ignore_pattern(rb";" + IGNORE_WORD, IGNORE_HASH, IGNORE_SLASH, IGNORE_C_BLOCK)
+}
+
+
+def file_ignored(original, extension):
+	if b"tfignore" not in original or extension in STRICT_JSON_EXTENSIONS:
+		return False
+	if extension in SHELL_EXTENSIONS or extension in (".fish", ".py", ".pyi", ".pyw", ".toml", ".cmake", ".mk", ".mak", ".make", ".makefile"):
+		kind = "hash"
+	elif extension in (".kmake", ".zig"):
+		kind = "slash"
+	elif extension == ".lua":
+		kind = "lua"
+	elif extension in (".bat", ".cmd"):
+		kind = "batch"
+	elif extension in (".ps1", ".psm1", ".psd1"):
+		kind = "powershell"
+	elif extension in (".asm", ".s", ".inc", ".nasm", ".masm"):
+		kind = "asm"
+	else:
+		kind = "c"
+	return IGNORE_PATTERNS[kind].search(original) is not None
+
+
+def process_file(path, preview, extension, verbose=False, quiet=False):
+	try:
+		if path.is_symlink() or not path.is_file():
+			log("UNCHANGED", f"{path} (not a regular file)", verbose)
+			return "UNCHANGED", False, 0
+
+		original = path.read_bytes()
+		if b"\0" in original:
+			log("UNCHANGED", f"{path} (not plain text)", verbose)
+			return "UNCHANGED", False, 0
+
+		if file_ignored(original, extension):
+			log("SKIPPED", f"{path} (tfignore)", verbose)
+			return "SKIP", False, 0
+
+		updated = normalize_source(original, extension)
+		if updated == original:
+			log("UNCHANGED", path, verbose)
+			return "UNCHANGED", False, 0
+
+		# Normalization only changes physical line prefixes. Count each
+		# affected line once, and only count successful writes or previews.
+		old_lines=original.splitlines(keepends=True)
+		new_lines=updated.splitlines(keepends=True)
+		changed_lines=sum(old!=new for old,new in zip(old_lines,new_lines))+abs(len(old_lines)-len(new_lines))
+		message=f"{path} ({changed_lines} {'line' if changed_lines==1 else 'lines'})"
+		if preview:
+			log("WOULD CHANGE", message, not quiet)
+		else:
+			replace_file(path, updated)
+			log("CHANGED", message, not quiet)
+		return "CHANGED", False, changed_lines
+	except LegacyPython as reason:
+		log("SKIPPED", f"{path} ({reason})", verbose)
+		return "SKIP", False, 0
+	except Exception as error:
+		log("UNCHANGED", f"{path} (error: {error})")
+		return "UNCHANGED", True, 0
+
+
+def main():
+	start = time.monotonic()
+	parser = argparse.ArgumentParser(
+		description="Normalize source indentation to real tabs (four-column display width).",
+		epilog="Preserves literal contents, Python nesting and Make recipe syntax; validates JSON/JSONC/TOML. YAML, Markdown and plain text are excluded. A standalone tfignore comment skips a source file; strict JSON formats use a .tfignore filename suffix before the extension.",
+		allow_abbrev=False,
+		add_help=False
+	)
+	parser.add_argument("--help", "--h", action="help", help="Show this help message and exit")
+	parser.add_argument("paths", nargs="+", type=Path, help="Source files or directories")
+	parser.add_argument("--dry-run", "--dr", action="store_true", help="List changes without writing files")
+	output = parser.add_mutually_exclusive_group()
+	output.add_argument("--verbose", "--v", action="store_true", help="List all file results, including skipped and unchanged files")
+	output.add_argument("--quiet", "--q", action="store_true", help="Print only errors and the final summary")
+	args = parser.parse_args()
+
+	counts = {"CHANGED": 0, "UNCHANGED": 0, "SKIP": 0, "ERROR": 0, "LINES": 0}
+	pending = set()
+	seen = set()
+	def scan_error(error):
+		log("ERROR", str(error))
+		counts["ERROR"] += 1
+
+	def collect():
+		nonlocal pending
+		if not pending:
+			return
+		done, pending = wait(pending, return_when=FIRST_COMPLETED)
+		for future in done:
+			status, failed, changed_lines = future.result()
+			counts[status] += 1
+			counts["ERROR"] += int(failed)
+			counts["LINES"] += changed_lines
+
+	with ThreadPoolExecutor(max_workers=WORKERS) as executor:
+		def submit(path):
+			key = os.path.normcase(os.path.abspath(path))
+			if key in seen:
+				return
+			seen.add(key)
+			if path.name.lower().endswith(JSON_IGNORE_SUFFIXES):
+				log("SKIPPED", f"{path} (tfignore filename)", args.verbose)
+				counts["SKIP"] += 1
+				return
+
+			extension = source_extension(path)
+			if extension is None:
+				log("SKIPPED", f"{path} (unsupported format)", args.verbose)
+				counts["SKIP"] += 1
+				return
+
+			pending.add(executor.submit(process_file, path, args.dry_run, extension, args.verbose, args.quiet))
+			if len(pending) >= WORKERS * 2:
+				collect()
+
+		log("INFO", f"Using {WORKERS} workers" + (" (dry run)" if args.dry_run else ""), not args.quiet)
+		for path in args.paths:
+			if not args.quiet:
+				print(f"=== {path} ===", flush=True)
+			if path.is_dir() and not path.is_symlink():
+				for root, dirs, files in os.walk(path, onerror=scan_error, followlinks=False):
+					dirs[:] = sorted(d for d in dirs if d != ".git")
+					for name in sorted(files):
+						submit(Path(root) / name)
+			elif path.is_file() or path.is_symlink():
+				submit(path)
+			else:
+				log("ERROR", f"Path not found: {path}")
+				counts["ERROR"] += 1
+
+			while pending:
+				collect()
+
+	print("=== Summary ===" if args.quiet else "\n=== Summary ===")
+	label = "Files would change:" if args.dry_run else "Files changed:"
+	print(f"{label:<20}{counts['CHANGED']}")
+	line_label = "Lines would change:" if args.dry_run else "Lines changed:"
+	print(f"{line_label:<20}{counts['LINES']}")
+	print(f"{'Files unchanged:':<20}{counts['UNCHANGED']}")
+	print(f"{'Files skipped:':<20}{counts['SKIP']}")
+	print(f"{'Errors:':<20}{counts['ERROR']}")
+	print(f"Total time: {time.monotonic()-start:.2f}s.")
+	return 1 if counts["ERROR"] else 0
+
+
+if __name__ == "__main__":
+	try:
+		sys.exit(main())
+	except KeyboardInterrupt:
+		print()
+		log("CANCELLED", "Interrupted.")
+		sys.exit(130)

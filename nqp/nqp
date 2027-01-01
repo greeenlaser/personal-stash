@@ -5,10 +5,10 @@ set -euo pipefail
 
 #check if discord exists
 if [ -e /usr/bin/discord ]; then
-    echo "Discord exists!"
+	echo "Discord exists!"
 else
-    echo "Discord not found!"
-    exit 1
+	echo "Discord not found!"
+	exit 1
 fi
 
 #run the batch

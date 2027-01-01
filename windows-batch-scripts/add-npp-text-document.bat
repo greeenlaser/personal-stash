@@ -2,10 +2,10 @@
 :: Check for Administrator privileges
 net session >nul 2>&1
 if %errorlevel% neq 0 (
-    echo This script requires administrator privileges.
-    echo Please run as administrator.
-    pause
-    exit /b
+	echo This script requires administrator privileges.
+	echo Please run as administrator.
+	pause
+	exit /b
 )
 
 echo Creating .txt registry keys for 'New -> Text Document'...
@@ -15,10 +15,10 @@ set "NPP_PATH=C:\Program Files\Notepad++\notepad++.exe"
 
 :: Verify if Notepad++ exists
 if not exist "%NPP_PATH%" (
-    echo Notepad++ not found at %NPP_PATH%.
-    echo Please update the script with the correct path to notepad++.exe.
-    pause
-    exit /b
+	echo Notepad++ not found at %NPP_PATH%.
+	echo Please update the script with the correct path to notepad++.exe.
+	pause
+	exit /b
 )
 
 :: Ensure .txt uses the 'txtfile' ProgID
