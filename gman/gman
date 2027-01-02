@@ -31,6 +31,7 @@ import argparse
 import hashlib
 import json
 import os
+import re
 import shutil
 import stat
 import subprocess
@@ -58,12 +59,12 @@ def log(label, message):
 	print(f"    [{label}] {message}", flush=True)
 
 
-def git(repo, *args, read_only=True, timeout=None):
+def git(repo, *args, read_only=True, timeout=None, no_lazy_fetch=False):
 	env = dict(os.environ, LC_ALL="C", GIT_OPTIONAL_LOCKS="0", GIT_TERMINAL_PROMPT="0")
 	# Resolve each discovered repository, not a caller's exported Git paths.
 	for key in ("GIT_DIR", "GIT_WORK_TREE", "GIT_COMMON_DIR", "GIT_INDEX_FILE", "GIT_OBJECT_DIRECTORY", "GIT_ALTERNATE_OBJECT_DIRECTORIES", "GIT_PREFIX", "GIT_NAMESPACE"):
 		env.pop(key, None)
-	if read_only:
+	if read_only or no_lazy_fetch:
 		env["GIT_NO_LAZY_FETCH"] = "1"
 	options = ["--no-optional-locks", "-c", "core.fsmonitor=false"]
 	if not read_only:
@@ -146,7 +147,7 @@ def find_repositories(verbose, errors):
 		errors.append(error)
 
 	for root, dirs, files in os.walk(".", onerror=on_error):
-		dirs.sort()
+		dirs[:] = sorted(name for name in dirs if not name.startswith((".gman-git-backup-", ".gman-git-repair-")))
 		depth = len(os.path.relpath(root, ".").split(os.sep)) if root != "." else 0
 		found = ".git" in dirs or ".git" in files
 		if ".git" in dirs:
@@ -279,7 +280,8 @@ def parse_args():
 			f"  Status uses a 5-minute fetch cache; resets fetch fresh refs; fetch timeout is {FETCH_TIMEOUT} seconds.\n"
 			"  Local changes are always checked fresh.\n"
 			"  Remote refs are refreshed when the cache is stale. No action pushes to a remote.\n"
-			"  Failed fetches block resets; status still shows local changes.\n\n"
+			"  Failed fetches block resets; status still shows local changes.\n"
+			"  Reset can repair recognized zero-filled metadata after separate confirmation.\n\n"
 			"Branch status:\n"
 			"  *  Current branch\n"
 			"  ahead / behind  Local / upstream commits missing from the other branch\n"
@@ -605,9 +607,9 @@ def status_repo(repo, verbose):
 
 
 
-def confirm_reset():
+def confirm_action(question, cancelled):
 	default = "\033[4mn\033[0m" if sys.stdout.isatty() else "n"
-	prompt = f"Reset repositories? [y/{default}]: "
+	prompt = f"{question} [y/{default}]: "
 	while True:
 		try:
 			answer = input(prompt)
@@ -619,9 +621,235 @@ def confirm_reset():
 		if answer == "y":
 			return True
 		if answer in ("", "n"):
-			log("CANCELLED", "Reset cancelled.")
+			log("CANCELLED", cancelled)
 			return False
 		log("WARNING", "Enter y or n.")
+
+
+def confirm_reset():
+	return confirm_action("Reset repositories?", "Reset cancelled.")
+
+
+def repair_regular(info):
+	return not stat.S_ISLNK(info.st_mode) and not (getattr(info, "st_file_attributes", 0) & getattr(stat, "FILE_ATTRIBUTE_REPARSE_POINT", 0))
+
+
+def repair_bytes(path, limit=4096):
+	try:
+		info = path.lstat()
+		if not repair_regular(info) or not stat.S_ISREG(info.st_mode) or info.st_size > limit:
+			return None
+		return path.read_bytes()
+	except FileNotFoundError:
+		return None
+
+
+def zero_filled(data):
+	return bool(data) and not any(data)
+
+
+def last_reflog_entry(path):
+	# Only the final complete record is evidence of the latest tip; never
+	# skip an invalid tail and silently recover an older commit.
+	try:
+		info = path.lstat()
+		if not repair_regular(info) or not stat.S_ISREG(info.st_mode):
+			return None
+		with path.open("rb") as file:
+			offset = max(0, info.st_size - 65536)
+			file.seek(offset)
+			data = file.read()
+			if offset and data.count(b"\n") < 2:
+				return None
+	except FileNotFoundError:
+		return None
+	if not data.endswith(b"\n"):
+		return None
+	line = data.splitlines()[-1]
+	match = re.fullmatch(rb"([0-9a-f]{40}|[0-9a-f]{64}) ([0-9a-f]{40}|[0-9a-f]{64}) [^\t]*\t(.*)", line)
+	if not match or len(match[1]) != len(match[2]) or not any(c != 48 for c in match[2]):
+		return None
+	return match[1].decode("ascii"), match[2].decode("ascii"), match[3]
+
+
+def repair_metadata_state(directory):
+	# Expensive recovery-only scan, not part of a healthy status/reset.
+	# Refuse active Git locks, special files, and redirected metadata.
+	revisions = {}
+	def inspect(path):
+		info = path.lstat()
+		if not repair_regular(info) or not (stat.S_ISDIR(info.st_mode) or stat.S_ISREG(info.st_mode)):
+			raise RuntimeError(f"Automatic repair cannot inspect redirected or special metadata: {path.name}")
+		if path.name.endswith(".lock"):
+			raise RuntimeError(f"Git lock is present: {path.name}; close other Git operations first")
+		revisions[path.relative_to(directory).as_posix()] = (info.st_dev, info.st_ino, info.st_mode, info.st_size, info.st_mtime_ns, info.st_ctime_ns)
+	inspect(directory)
+	def walk_error(error):
+		raise error
+	for root, dirs, files in os.walk(directory, followlinks=False, onerror=walk_error):
+		for name in dirs + files:
+			inspect(Path(root) / name)
+	return revisions
+
+
+def inspect_repair(repo):
+	# Recognize only the observed power-loss pattern. Unknown corruption,
+	# missing/unborn refs and linked worktrees follow normal fail-closed checks.
+	root = Path(repo).resolve()
+	directory = root / ".git"
+	if not directory.is_dir() or directory.is_symlink():
+		return None
+	index = directory / "index"
+	index_bad = False
+	try:
+		info = index.lstat()
+		if repair_regular(info) and stat.S_ISREG(info.st_mode):
+			with index.open("rb") as file:
+				index_bad = file.read(4) == bytes(4)
+	except FileNotFoundError:
+		pass
+	orig_bad = zero_filled(repair_bytes(directory / "ORIG_HEAD"))
+	head = repair_bytes(directory / "HEAD")
+	ref = None
+	ref_bad = False
+	if head and head.startswith(b"ref: refs/heads/"):
+		try:
+			candidate = head[5:].rstrip(b"\r\n").decode("utf-8")
+		except UnicodeError:
+			candidate = ""
+		# Do not follow unverified paths or metadata symlink parents.
+		if candidate.startswith("refs/heads/") and "\\" not in candidate and all(part not in ("", ".", "..") and not any(ord(c) < 32 or c == ":" for c in part) for part in candidate.split("/")):
+			ref = candidate
+			path = directory / ref
+			if path.parent.resolve() == path.parent:
+				ref_bad = zero_filled(repair_bytes(path))
+	if not (index_bad or orig_bad or ref_bad):
+		return None
+	# The backup must remain outside all enclosing Git worktrees. Otherwise
+	# a parent repository's later clean/reset could delete the backup.
+	if root.parent == root or git(str(root.parent), "rev-parse", "--show-toplevel").returncode == 0:
+		raise RuntimeError("Automatic repair cannot keep a backup outside the enclosing working tree; repair refused")
+	if not ref or git(repo, "check-ref-format", ref).returncode:
+		raise RuntimeError("Automatic repair cannot establish the current local branch from HEAD")
+	if (directory / "commondir").exists() or ((directory / "worktrees").exists() and any((directory / "worktrees").iterdir())):
+		raise RuntimeError("Automatic repair is not supported for linked worktrees")
+	if any((directory / name).exists() for name in ("rebase-merge", "rebase-apply", "sequencer", "BISECT_START", "MERGE_HEAD", "CHERRY_PICK_HEAD", "REVERT_HEAD")):
+		raise RuntimeError("Automatic repair refused during an unfinished Git operation")
+	actual = checked(repo, "Cannot verify Git metadata directory", "rev-parse", "--absolute-git-dir").rstrip("\r\n")
+	if not os.path.samefile(actual, directory):
+		raise RuntimeError("Automatic repair refused for redirected Git metadata")
+	actual_root = checked(repo, "Cannot verify repository root", "rev-parse", "--show-toplevel").rstrip("\r\n")
+	if not os.path.samefile(actual_root, root):
+		raise RuntimeError("Automatic repair refused for a different working tree")
+	snapshot = repair_metadata_state(directory)
+	head_log = last_reflog_entry(directory / "logs/HEAD")
+	if ref_bad:
+		branch_log = last_reflog_entry(directory / "logs" / ref)
+		if not head_log or not branch_log or head_log[1] != branch_log[1]:
+			raise RuntimeError("Corrupt branch reference: HEAD and branch reflogs do not establish the same latest commit; repair refused")
+		tip = head_log[1]
+	else:
+		tip = checked(repo, "Cannot establish the local HEAD commit for repair", "rev-parse", "--verify", "HEAD^{commit}").strip()
+	if checked(repo, "Recovered commit is missing or invalid", "cat-file", "-t", tip).strip() != "commit":
+		raise RuntimeError("Recovered reference does not identify a commit; repair refused")
+	previous = None
+	if orig_bad and head_log and head_log[1] == tip and head_log[2].startswith(b"reset: moving to "):
+		candidate = git(repo, "cat-file", "-t", head_log[0])
+		if candidate.returncode == 0 and candidate.stdout.strip() == "commit":
+			previous = head_log[0]
+	if repair_metadata_state(directory) != snapshot:
+		raise RuntimeError("Git metadata changed during repair inspection")
+	return {"directory": directory, "ref": ref, "tip": tip, "index": index_bad, "orig": orig_bad,
+		"branch": ref_bad, "previous": previous, "snapshot": snapshot}
+
+
+def durable_copy(source, destination):
+	# Repair is rare; flush the copied bytes too, not just rebuilt refs/index.
+	shutil.copyfile(source, destination)
+	with open(destination, "r+b") as file:
+		os.fsync(file.fileno())
+	shutil.copystat(source, destination)
+	return destination
+
+
+def show_repair(plan):
+	fields = []
+	if plan["index"]:
+		fields.append("index")
+	if plan["branch"]:
+		fields.append(plan["ref"])
+	if plan["orig"]:
+		fields.append("ORIG_HEAD")
+	log("WARNING", "Zero-filled Git metadata: " + ", ".join(fields))
+	log("INFO", f"Recover {short(plan['ref'])} at {plan['tip'][:12]}")
+	if plan["index"]:
+		log("WARNING", "Staging will be rebuilt from HEAD; working files and original metadata will be preserved.")
+	if plan["orig"] and not plan["previous"]:
+		log("INFO", "Previous HEAD could not be established; damaged ORIG_HEAD will remain only in the backup.")
+
+
+def repair_repository(repo, plan, verbose):
+	if inspect_repair(repo) != plan:
+		raise RuntimeError("Git metadata changed; repair aborted")
+	directory = plan["directory"]
+	root = directory.parent
+	with tempfile.TemporaryDirectory(prefix=".gman-git-repair-", dir=root.parent) as temp:
+		temporary = Path(temp)
+		copy = temporary / "metadata"
+		hooks = temporary / "no-hooks"
+		hooks.mkdir()
+		shutil.copytree(directory, copy, symlinks=True, copy_function=durable_copy)
+		repair_metadata_state(copy)
+		if repair_metadata_state(directory) != plan["snapshot"]:
+			raise RuntimeError("Git metadata changed while making repair copy; original preserved")
+		def invoke(*args, write=False):
+			result = git(repo, f"--git-dir={copy}", f"--work-tree={root}", "-c", f"core.hooksPath={hooks}", *args,
+				read_only=not write, no_lazy_fetch=True)
+			if result.returncode:
+				raise GitError("Git metadata repair verification failed; original preserved", result)
+			if verbose:
+				details(result)
+			return result.stdout
+		if plan["branch"]:
+			(copy / plan["ref"]).unlink()
+			invoke("update-ref", "-m", "Recover from matching reflogs", plan["ref"], plan["tip"], write=True)
+		if plan["orig"]:
+			(copy / "ORIG_HEAD").unlink()
+			if plan["previous"]:
+				invoke("update-ref", "ORIG_HEAD", plan["previous"], write=True)
+		if plan["index"]:
+			(copy / "index").unlink()
+			invoke("read-tree", plan["tip"], write=True)
+		if invoke("rev-parse", "--verify", "HEAD^{commit}").strip() != plan["tip"]:
+			raise RuntimeError("Repaired HEAD does not match the approved commit")
+		invoke("fsck", "--full")
+		invoke("ls-files", "--stage", "--", ".git")
+		if repair_metadata_state(directory) != plan["snapshot"]:
+			raise RuntimeError("Git metadata changed before repair installation; original preserved")
+		backup = root.parent / f".gman-git-backup-{root.name}-{time.strftime('%Y%m%d-%H%M%S')}-{temporary.name.rsplit('-', 1)[-1]}"
+		if os.path.lexists(backup):
+			raise RuntimeError("Repair backup destination already exists")
+		try:
+			os.rename(directory, backup)
+			os.rename(copy, directory)
+		except BaseException:
+			if os.path.lexists(backup):
+				if not os.path.lexists(directory):
+					try:
+						os.rename(backup, directory)
+					except OSError:
+						log("ERROR", f"Cannot restore original metadata; retained: {backup}")
+						raise
+				else:
+					log("ERROR", f"Original metadata retained: {backup}")
+			raise
+		log("INFO", f"Original damaged metadata retained: {backup}")
+		# The verified copy was renamed, not copied again. Ensure Git can open
+		# the installed metadata before proceeding to ordinary reset planning.
+		validate_repository(repo)
+		if checked(repo, "Cannot verify repaired HEAD", "rev-parse", "--verify", "HEAD^{commit}").strip() != plan["tip"]:
+			raise RuntimeError("Installed metadata HEAD changed; review backup and repository")
+		log("CHANGED", "Git metadata repaired; working files untouched")
 
 
 def eligible_repo(repo):
@@ -900,9 +1128,16 @@ def reset_repositories(repositories, scan_errors, verbose):
 		return summary(counts, scan_errors)
 
 	eligible = []
+	repairs = []
 	# Validate every repository before fetching or planning any destructive work.
 	for repo in repositories:
 		try:
+			plan = inspect_repair(repo)
+			if plan:
+				print(f"=== {repo} ===", flush=True)
+				show_repair(plan)
+				repairs.append((repo, plan))
+				continue
 			reason, group = eligible_repo(repo)
 			if reason:
 				print(f"=== {repo} ===", flush=True)
@@ -916,8 +1151,28 @@ def reset_repositories(repositories, scan_errors, verbose):
 			counts[FAILED] += 1
 	if counts[FAILED]:
 		log("ERROR", "Reset aborted")
-		counts[SKIPPED] += len(eligible)
+		counts[SKIPPED] += len(eligible) + len(repairs)
 		return summary(counts, scan_errors)
+	if repairs:
+		if not confirm_action("Repair damaged Git metadata?", "Repair and reset cancelled."):
+			counts[SKIPPED] += len(eligible) + len(repairs)
+			return summary(counts, scan_errors)
+		for index, (repo, plan) in enumerate(repairs):
+			print(f"=== {repo} ===", flush=True)
+			try:
+				repair_repository(repo, plan, verbose)
+				reason, group = eligible_repo(repo)
+				if reason:
+					log("SKIP", reason)
+					counts[SKIPPED] += 1
+				else:
+					eligible.append((repo, group))
+			except (OSError, RuntimeError, ValueError) as error:
+				report_error(error)
+				log("ERROR", "Repair failed; reset aborted")
+				counts[FAILED] += 1
+				counts[SKIPPED] += len(eligible) + len(repairs) - index - 1
+				return summary(counts, scan_errors)
 
 	scanned = {path_key(repo) for repo, _ in eligible}
 	groups = set()

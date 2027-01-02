@@ -1136,25 +1136,141 @@ class FailureTests(GitFixture):
 		index.write_bytes(bytes(index.stat().st_size))
 		before = self.snapshot()
 		self.advance_remote("main", "incoming")
-		for action in ("status", "reset"):
-			out = self.tool(action, answer="y\n", expected=1)
-			self.assertIn("Cannot read Git index", out)
-			self.assertIn("bad signature", out)
-			self.assertNotIn("Fetching from remote", out)
-			self.assertNotIn("Reset repositories?", out)
-			self.assertEqual(before, self.snapshot())
+		out = self.tool("status", expected=1)
+		self.assertIn("Cannot read Git index", out)
+		self.assertIn("bad signature", out)
+		self.assertNotIn("Fetching from remote", out)
+		self.assertEqual(before, self.snapshot())
+		out = self.tool("reset", answer="n\n")
+		self.assertIn("Zero-filled Git metadata: index", out)
+		self.assertIn("Repair and reset cancelled", out)
+		self.assertNotIn("Fetching from remote", out)
+		self.assertNotIn("Reset repositories?", out)
+		self.assertEqual(before, self.snapshot())
 
 	def test_zero_filled_branch_detected_before_fetch(self):
 		ref = self.repo / ".git" / "refs" / "heads" / "main"
-		if not ref.exists():
-			self.git(self.repo, "update-ref", "refs/heads/main", "HEAD")
 		ref.write_bytes(bytes(41))
 		before = self.snapshot()
-		for action in ("status", "reset"):
-			out = self.tool(action, answer="y\n", expected=1)
-			self.assertIn("HEAD does not reference a valid commit", out)
-			self.assertNotIn("Fetching from remote", out)
-			self.assertEqual(before, self.snapshot())
+		out = self.tool("status", expected=1)
+		self.assertIn("HEAD does not reference a valid commit", out)
+		self.assertNotIn("Fetching from remote", out)
+		self.assertEqual(before, self.snapshot())
+		out = self.tool("reset", answer="n\n")
+		self.assertIn("Zero-filled Git metadata: refs/heads/main", out)
+		self.assertIn("Repair and reset cancelled", out)
+		self.assertEqual(before, self.snapshot())
+
+	def test_repair_index_and_orig_head_preserves_worktree(self):
+		gitdir = self.repo / ".git"
+		tip = self.git(self.repo, "rev-parse", "HEAD")
+		self.git(self.repo, "reset", "--hard", tip)
+		(self.repo / "base").write_text("local content")
+		(self.repo / "untracked").write_text("keep")
+		index = gitdir / "index"
+		index.write_bytes(bytes(index.stat().st_size))
+		(gitdir / "ORIG_HEAD").write_bytes(bytes(41))
+		self.command(self.repo, "git", "hash-object", "-w", "--stdin", answer="dangling test blob")
+		out = self.tool("rs", answer="y\nn\n")
+		self.assertIn("Git metadata repaired; working files untouched", out)
+		self.assertNotIn("dangling blob", out)
+		self.assertIn("Reset cancelled", out)
+		self.assertEqual(tip, self.git(self.repo, "rev-parse", "HEAD"))
+		self.assertEqual(tip, self.git(self.repo, "rev-parse", "ORIG_HEAD"))
+		self.assertEqual((self.repo / "base").read_text(), "local content")
+		self.assertEqual((self.repo / "untracked").read_text(), "keep")
+		self.git(self.repo, "fsck", "--full")
+		backups = list(self.scan.glob(".gman-git-backup-*"))
+		self.assertEqual(len(backups), 1)
+		self.assertTrue(all(b == 0 for b in (backups[0] / "index").read_bytes()))
+		self.assertEqual((backups[0] / "ORIG_HEAD").read_bytes(), bytes(41))
+		self.assertFalse(list(self.scan.glob(".gman-git-repair-*")))
+		# Retained metadata is not scanned as a working repository next time.
+		out = self.tool("st", verbose=True)
+		self.assertIn("Repositories processed: 1", out)
+		self.assertNotIn(".gman-git-backup-", out)
+
+	def test_repair_branch_index_orig_then_continue_reset(self):
+		gitdir = self.repo / ".git"
+		tip = self.git(self.repo, "rev-parse", "HEAD")
+		self.git(self.repo, "reset", "--hard", tip)
+		(self.repo / "base").write_text("local content")
+		(gitdir / "index").write_bytes(bytes((gitdir / "index").stat().st_size))
+		(gitdir / "refs/heads/main").write_bytes(bytes(41))
+		(gitdir / "ORIG_HEAD").write_bytes(bytes(41))
+		self.command(self.repo, "git", "hash-object", "-w", "--stdin", answer="dangling test blob")
+		out = self.tool("rs", answer="y\ny\n", verbose=True)
+		self.assertIn("Git metadata repaired; working files untouched", out)
+		self.assertIn("dangling blob", out)
+		self.assertIn("Reset working tree", out)
+		self.assertEqual(tip, self.git(self.repo, "rev-parse", "HEAD"))
+		self.assertEqual((self.repo / "base").read_text(), "initial")
+		self.git(self.repo, "fsck", "--full")
+		backup = next(self.scan.glob(".gman-git-backup-*"))
+		self.assertEqual((backup / "refs/heads/main").read_bytes(), bytes(41))
+		self.assertFalse(list(self.scan.glob(".gman-git-repair-*")))
+
+	def test_repair_refuses_disagreeing_reflogs(self):
+		gitdir = self.repo / ".git"
+		log = gitdir / "logs/refs/heads/main"
+		log.write_bytes(log.read_bytes() + b"malformed trailing log line\n")
+		(gitdir / "refs/heads/main").write_bytes(bytes(41))
+		before = self.snapshot()
+		out = self.tool("rs", answer="y\n", expected=1)
+		self.assertIn("reflogs do not establish the same latest commit", out)
+		self.assertNotIn("Repair damaged Git metadata?", out)
+		self.assertEqual(before, self.snapshot())
+		self.assertFalse(list(self.scan.glob(".gman-git-*-*")))
+
+	def test_repair_fails_on_unrecoverable_object_without_installing(self):
+		gitdir = self.repo / ".git"
+		self.commit(self.repo, "new-content", "unique blob content")
+		blob = self.git(self.repo, "rev-parse", "HEAD:new-content")
+		(gitdir / "objects" / blob[:2] / blob[2:]).unlink()
+		(gitdir / "index").write_bytes(bytes((gitdir / "index").stat().st_size))
+		before = self.snapshot()
+		out = self.tool("rs", answer="y\n", expected=1)
+		self.assertIn("repair verification failed; original preserved", out)
+		self.assertNotIn("Fetching from remote", out)
+		self.assertEqual(before, self.snapshot())
+		self.assertFalse(list(self.scan.glob(".gman-git-*-*")))
+
+	def test_repair_refuses_active_git_lock(self):
+		gitdir = self.repo / ".git"
+		(gitdir / "index").write_bytes(bytes((gitdir / "index").stat().st_size))
+		(gitdir / "index.lock").write_bytes(b"pending")
+		before = self.snapshot()
+		out = self.tool("rs", answer="y\n", expected=1)
+		self.assertIn("Git lock is present: index.lock", out)
+		self.assertNotIn("Repair damaged Git metadata?", out)
+		self.assertEqual(before, self.snapshot())
+
+	def test_repair_orig_head_only_keeps_existing_index(self):
+		gitdir = self.repo / ".git"
+		# An unknown ORIG_HEAD is optional and can remain absent. A valid
+		# index must not be reconstructed or lose its existing staged state.
+		(self.repo / "base").write_text("staged")
+		self.git(self.repo, "add", "base")
+		index = (gitdir / "index").read_bytes()
+		(gitdir / "ORIG_HEAD").write_bytes(bytes(41))
+		out = self.tool("rs", answer="y\nn\n")
+		self.assertIn("Zero-filled Git metadata: ORIG_HEAD", out)
+		self.assertIn("Git metadata repaired", out)
+		self.assertEqual(index, (gitdir / "index").read_bytes())
+		self.assertEqual((self.repo / "base").read_text(), "staged")
+		self.assertTrue(list(self.scan.glob(".gman-git-backup-*")))
+		self.assertFalse(list(self.scan.glob(".gman-git-repair-*")))
+
+	def test_repair_nested_repository_refuses_unsafe_backup_location(self):
+		nested = self.repo / "nested"
+		self.clone(nested)
+		index = nested / ".git" / "index"
+		index.write_bytes(bytes(index.stat().st_size))
+		before = self.snapshot()
+		out = self.tool("rs", answer="y\n", expected=1)
+		self.assertIn("cannot keep a backup outside the enclosing working tree", out)
+		self.assertNotIn("Repair damaged Git metadata?", out)
+		self.assertEqual(before, self.snapshot())
 
 	def test_fetch_preserves_index_fetch_head_and_local_refs(self):
 		index = self.repo / ".git" / "index"
