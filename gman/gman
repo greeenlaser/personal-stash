@@ -140,7 +140,8 @@ def find_repositories(verbose, errors):
 			except ValueError:
 				add(top)
 		elif not (os.path.lexists(".git") or "not a git repository" in result.stderr.lower()
-			or "must be run in a work tree" in result.stderr.lower()):
+			or "must be run in a work tree" in result.stderr.lower()
+			or ("cannot use bare repository" in result.stderr.lower() and "safe.barerepository" in result.stderr.lower())):
 			raise GitError("Cannot discover enclosing repository", result)
 	except (OSError, RuntimeError, ValueError) as error:
 		report_error(error)
@@ -150,6 +151,9 @@ def find_repositories(verbose, errors):
 		dirs[:] = sorted(name for name in dirs if not name.startswith((".gman-git-backup-", ".gman-git-repair-")))
 		depth = len(os.path.relpath(root, ".").split(os.sep)) if root != "." else 0
 		found = ".git" in dirs or ".git" in files
+		if not found and "HEAD" in files and "objects" in dirs and ("refs" in dirs or "reftable" in dirs):
+			dirs.clear()
+			continue
 		if ".git" in dirs:
 			dirs.remove(".git")
 		if depth >= MAX_DEPTH:
@@ -185,12 +189,61 @@ def current_branch(repo):
 	raise GitError("Cannot resolve HEAD", result)
 
 
-def operation_state(repo):
-	git_dir = checked(repo, "Cannot locate Git directory", "rev-parse", "--absolute-git-dir").rstrip("\r\n")
-	return tuple(name for name in (
-		"rebase-merge", "rebase-apply", "sequencer", "BISECT_START",
-		"MERGE_HEAD", "CHERRY_PICK_HEAD", "REVERT_HEAD"
-	) if os.path.exists(os.path.join(git_dir, name)))
+def repository_storage(repo):
+	# Older Git echoes unknown rev-parse options; inspect the actual output
+	# instead of assuming storage based on Git's version or .git layout.
+	output = checked(repo, "Cannot locate Git directory", "rev-parse", "--absolute-git-dir",
+		"--show-ref-storage-format", "--show-ref-format").rstrip("\r\n")
+	parts = output.rsplit("\n", 2)
+	if len(parts) != 3 or not parts[0]:
+		raise RuntimeError("Cannot establish Git reference storage")
+	directory, new_storage, old_storage = parts
+	storage = old_storage if new_storage == "--show-ref-storage-format" else new_storage
+	if new_storage != "--show-ref-storage-format" and old_storage != "--show-ref-format" and new_storage != old_storage:
+		raise RuntimeError("Inconsistent Git reference storage")
+	if storage == "--show-ref-format":
+		result = git(repo, "config", "--local", "--get", "extensions.refstorage")
+		if result.returncode == 1 and not result.stdout and not result.stderr:
+			storage = "files"
+		elif result.returncode == 0:
+			storage = result.stdout.strip()
+		else:
+			raise GitError("Cannot establish Git reference storage", result)
+	if storage not in ("files", "reftable"):
+		raise RuntimeError(f"Unknown Git reference storage: {storage}")
+	return directory, storage
+
+
+def operation_state(repo, metadata=None):
+	git_dir, storage = metadata or repository_storage(repo)
+	states = []
+	for name in ("rebase-merge", "rebase-apply", "sequencer", "BISECT_START",
+		"MERGE_HEAD", "CHERRY_PICK_HEAD", "REVERT_HEAD"):
+		path = Path(git_dir) / name
+		if path.exists():
+			# Include the actual operation marker in the approved reset plan,
+			# not only its name. MERGE_HEAD may contain several object IDs.
+			states.append((name, path.read_bytes() if path.is_file() else None))
+		elif storage == "reftable" and name in ("CHERRY_PICK_HEAD", "REVERT_HEAD"):
+			result = git(repo, "show-ref", "--exists", name)
+			if result.returncode == 0:
+				value = checked(repo, f"Cannot resolve Git operation reference {name}", "rev-parse", "--verify", name).strip()
+				states.append((name, value))
+			elif result.returncode != 2:
+				raise GitError(f"Cannot inspect Git operation reference {name}", result)
+	return tuple(states)
+
+
+def verify_mutation_refs(repo):
+	# A broken reftable stack can look empty to enumeration commands.
+	# Probe exact logical references before any refresh/reset writes. Reserve
+	# full reflog/table verification for rare recovery, not routine fetches.
+	metadata = repository_storage(repo)
+	if metadata[1] == "reftable":
+		result = git(repo, "show-ref", "--exists", "HEAD")
+		if result.returncode:
+			raise GitError("Cannot verify reftable HEAD; Git mutation refused", result)
+		operation_state(repo, metadata)
 
 
 def short(ref):
@@ -475,6 +528,7 @@ def fetch_remotes(repo, verbose, force=False):
 		path.unlink(missing_ok=True)
 	except OSError:
 		pass
+	verify_mutation_refs(repo)
 	log("INFO", "Fetching from remote")
 	# Git permits atomic fetches for one remote at a time. Preserve
 	# fetch --all's skipFetchAll behavior while avoiding partial ref updates
@@ -721,7 +775,7 @@ def inspect_repair(repo):
 		if candidate.startswith("refs/heads/") and "\\" not in candidate and all(part not in ("", ".", "..") and not any(ord(c) < 32 or c == ":" for c in part) for part in candidate.split("/")):
 			ref = candidate
 			path = directory / ref
-			if path.parent.resolve() == path.parent:
+			if path.parent.is_dir() and path.parent.resolve() == path.parent:
 				ref_bad = zero_filled(repair_bytes(path))
 	if not (index_bad or orig_bad or ref_bad):
 		return None
@@ -729,20 +783,25 @@ def inspect_repair(repo):
 	# a parent repository's later clean/reset could delete the backup.
 	if root.parent == root or git(str(root.parent), "rev-parse", "--show-toplevel").returncode == 0:
 		raise RuntimeError("Automatic repair cannot keep a backup outside the enclosing working tree; repair refused")
-	if not ref or git(repo, "check-ref-format", ref).returncode:
-		raise RuntimeError("Automatic repair cannot establish the current local branch from HEAD")
 	if (directory / "commondir").exists() or ((directory / "worktrees").exists() and any((directory / "worktrees").iterdir())):
 		raise RuntimeError("Automatic repair is not supported for linked worktrees")
-	if any((directory / name).exists() for name in ("rebase-merge", "rebase-apply", "sequencer", "BISECT_START", "MERGE_HEAD", "CHERRY_PICK_HEAD", "REVERT_HEAD")):
-		raise RuntimeError("Automatic repair refused during an unfinished Git operation")
-	actual = checked(repo, "Cannot verify Git metadata directory", "rev-parse", "--absolute-git-dir").rstrip("\r\n")
+	actual, storage = repository_storage(repo)
 	if not os.path.samefile(actual, directory):
 		raise RuntimeError("Automatic repair refused for redirected Git metadata")
 	actual_root = checked(repo, "Cannot verify repository root", "rev-parse", "--show-toplevel").rstrip("\r\n")
 	if not os.path.samefile(actual_root, root):
 		raise RuntimeError("Automatic repair refused for a different working tree")
 	snapshot = repair_metadata_state(directory)
-	head_log = last_reflog_entry(directory / "logs/HEAD")
+	if storage == "reftable":
+		if orig_bad or ref_bad:
+			raise RuntimeError("Automatic repair of damaged reftable references is not supported")
+		checked(repo, "Cannot verify reftable references; automatic reference repair is not supported", "refs", "verify", "--strict", refs=True)
+		ref = current_branch(repo)
+	if operation_state(repo, (actual, storage)):
+		raise RuntimeError("Automatic repair refused during an unfinished Git operation")
+	if not ref or not ref.startswith("refs/heads/") or git(repo, "check-ref-format", ref).returncode:
+		raise RuntimeError("Automatic repair cannot establish the current local branch from HEAD")
+	head_log = last_reflog_entry(directory / "logs/HEAD") if storage == "files" else None
 	if ref_bad:
 		branch_log = last_reflog_entry(directory / "logs" / ref)
 		if not head_log or not branch_log or head_log[1] != branch_log[1]:
@@ -759,7 +818,7 @@ def inspect_repair(repo):
 			previous = head_log[0]
 	if repair_metadata_state(directory) != snapshot:
 		raise RuntimeError("Git metadata changed during repair inspection")
-	return {"directory": directory, "ref": ref, "tip": tip, "index": index_bad, "orig": orig_bad,
+	return {"directory": directory, "storage": storage, "ref": ref, "tip": tip, "index": index_bad, "orig": orig_bad,
 		"branch": ref_bad, "previous": previous, "snapshot": snapshot}
 
 
@@ -802,10 +861,10 @@ def repair_repository(repo, plan, verbose):
 		repair_metadata_state(copy)
 		if repair_metadata_state(directory) != plan["snapshot"]:
 			raise RuntimeError("Git metadata changed while making repair copy; original preserved")
-		def invoke(*args, write=False):
+		def invoke(*args, write=False, refs=False):
 			result = git(repo, f"--git-dir={copy}", f"--work-tree={root}", "-c", f"core.hooksPath={hooks}", *args,
 				read_only=not write, no_lazy_fetch=True)
-			if result.returncode:
+			if result.returncode or (refs and result.stderr):
 				raise GitError("Git metadata repair verification failed; original preserved", result)
 			if verbose:
 				details(result)
@@ -822,6 +881,10 @@ def repair_repository(repo, plan, verbose):
 			invoke("read-tree", plan["tip"], write=True)
 		if invoke("rev-parse", "--verify", "HEAD^{commit}").strip() != plan["tip"]:
 			raise RuntimeError("Repaired HEAD does not match the approved commit")
+		if plan["storage"] == "reftable":
+			invoke("refs", "verify", "--strict", refs=True)
+			if invoke("symbolic-ref", "--quiet", "HEAD").strip() != plan["ref"]:
+				raise RuntimeError("Repaired branch does not match the approved branch")
 		invoke("fsck", "--full")
 		invoke("ls-files", "--stage", "--", ".git")
 		if repair_metadata_state(directory) != plan["snapshot"]:
@@ -859,7 +922,7 @@ def eligible_repo(repo):
 		return "Detached HEAD", None
 	# A hard reset can clear a merge or single cherry-pick/revert, but it does
 	# not reliably clean up a multi-step operation's metadata.
-	if any(state in operation_state(repo) for state in ("rebase-merge", "rebase-apply", "sequencer", "BISECT_START")):
+	if any(name in ("rebase-merge", "rebase-apply", "sequencer", "BISECT_START") for name, _ in operation_state(repo)):
 		return "Git operation in progress", None
 	return None, common_dir(repo)
 
@@ -1035,6 +1098,7 @@ def show_plan(plan):
 
 
 def apply_reset(repo, verbose, plan):
+	verify_mutation_refs(repo)
 	original = plan["original"]
 	if current_branch(repo) != original or checked(repo, "Cannot resolve HEAD", "rev-parse", "--verify", "HEAD^{commit}").strip() != plan["original_commit"]:
 		raise RuntimeError("Current branch changed; reset aborted")
@@ -1085,6 +1149,8 @@ def apply_reset(repo, verbose, plan):
 			return FAILED
 	if failed:
 		return FAILED
+	if plan["operations"] and operation_state(repo):
+		raise RuntimeError("Git operation remains active after reset; further cleanup refused")
 	for name, upstream in plan["creates"]:
 		if not create_tracking_branch(repo, verbose, name, upstream):
 			failed = True
@@ -1227,6 +1293,7 @@ def reset_repositories(repositories, scan_errors, verbose):
 	for repo, primary, plan in plans:
 		try:
 			validate_repository(repo)
+			verify_mutation_refs(repo)
 			if inspect_repo(repo, primary, scanned, report=False) != plan:
 				raise RuntimeError("Reset plan changed; rerun gman --reset")
 		except (OSError, RuntimeError, ValueError) as error:

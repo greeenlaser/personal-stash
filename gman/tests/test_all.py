@@ -130,6 +130,9 @@ class CommandFixture(unittest.TestCase):
 		config.write_text("")
 		self.env.update(
 			GIT_CONFIG_NOSYSTEM="1",
+			GIT_DEFAULT_HASH="sha1",
+			GIT_DEFAULT_REF_FORMAT="files",
+			GIT_DEFAULT_REF_STORAGE_FORMAT="files",
 			GIT_CONFIG_GLOBAL=str(config),
 			GIT_ALLOW_PROTOCOL="file",
 			GIT_TERMINAL_PROMPT="0",
@@ -289,7 +292,7 @@ class GitFixture(CommandFixture):
 		# Bump the schema when the seed recipe changes. Git version is part
 		# of the key so a different Git installation can build its own seed.
 		git_version = self.git(self.base, "--version")
-		key = hashlib.sha256(f"v2:{os.name}:{git_version}".encode()).hexdigest()[:16]
+		key = hashlib.sha256(f"v3:{os.name}:{git_version}".encode()).hexdigest()[:16]
 		root = cache / f"seed-{key}"
 		with cache_lock(cache):
 			if not valid_seed(root):
@@ -1468,9 +1471,193 @@ class CacheTests(GitFixture):
 		self.assertEqual(len(self.records()), 2)
 
 
+class FormatTests(CommandFixture):
+	def repository(self, hash_format, ref_format):
+		self.env.update(GIT_DEFAULT_HASH=hash_format, GIT_DEFAULT_REF_FORMAT=ref_format,
+			GIT_DEFAULT_REF_STORAGE_FORMAT=ref_format)
+		Path(self.env["GIT_CONFIG_GLOBAL"]).write_text("[safe]\n\tbareRepository = explicit\n")
+		remote = self.base / "remote.git"
+		source = self.base / "source"
+		source.mkdir()
+		self.git(self.base, "init", "--bare", "-b", "main", str(remote))
+		self.git(source, "init", "-b", "main")
+		if self.git(source, "rev-parse", "--show-object-format") != hash_format:
+			self.skipTest("Git does not support requested object format")
+		actual = self.git(source, "rev-parse", "--show-ref-format")
+		if actual != ref_format and not (actual == "--show-ref-format" and ref_format == "files"):
+			self.skipTest("Git does not support requested reference storage")
+		(source / "tracked").write_text("initial")
+		self.git(source, "add", "tracked")
+		self.git(source, "commit", "-m", "Initial")
+		self.git(source, "remote", "add", "origin", str(remote))
+		self.git(source, "push", "-u", "origin", "main")
+		repo = self.scan / "repo"
+		self.git(self.scan, "clone", "--no-local", str(remote), str(repo))
+		return repo, source, remote
+
+	def verify_format(self, hash_format, ref_format):
+		repo, source, remote = self.repository(hash_format, ref_format)
+		tip = self.git(repo, "rev-parse", "HEAD")
+		self.assertEqual(len(tip), 40 if hash_format == "sha1" else 64)
+		# Status must ignore an implicitly discovered bare repository.
+		out = self.tool("st", cwd=remote)
+		self.assertIn("No Git repositories found", out)
+		# Native root refs may not be represented by metadata files.
+		for operation in ("CHERRY_PICK_HEAD", "REVERT_HEAD"):
+			self.git(repo, "update-ref", operation, tip)
+			if ref_format == "reftable":
+				self.assertFalse((repo / ".git" / operation).exists())
+			out = self.tool("st", cwd=repo)
+			self.assertIn("operation", out.lower())
+			out = self.tool("rs", cwd=repo, answer="y\n")
+			self.command(repo, "git", "show-ref", "--exists", operation, expected=2)
+			self.assertEqual(self.git(repo, "rev-parse", "HEAD"), tip)
+		# Repair the damaged index without touching actual content; declining
+		# the subsequent reset lets us examine the repaired repository.
+		(repo / "tracked").write_text("preserved working content")
+		index = repo / ".git" / "index"
+		index.write_bytes(bytes(index.stat().st_size))
+		out = self.tool("st", cwd=repo, expected=1)
+		self.assertIn("Cannot read Git index", out)
+		out = self.tool("rs", cwd=repo, answer="y\nn\n")
+		self.assertIn("Git metadata repaired; working files untouched", out)
+		self.assertEqual((repo / "tracked").read_text(), "preserved working content")
+		self.assertEqual(self.git(repo, "rev-parse", "HEAD"), tip)
+		self.assertEqual(self.git(repo, "symbolic-ref", "HEAD"), "refs/heads/main")
+		self.git(repo, "fsck", "--full")
+		self.assertEqual(len(list(repo.parent.glob(".gman-git-backup-*"))), 1)
+		self.assertFalse(list(repo.parent.glob(".gman-git-repair-*")))
+		# Normal upstream reset still works after repair.
+		(source / "tracked").write_text("upstream change")
+		self.git(source, "commit", "-am", "Update")
+		self.git(source, "push")
+		self.tool("rs", cwd=repo, answer="y\n")
+		self.assertEqual((repo / "tracked").read_text(), "upstream change")
+
+	def test_sha1_files(self):
+		self.verify_format("sha1", "files")
+
+	def test_sha256_files(self):
+		self.verify_format("sha256", "files")
+
+	def test_sha1_reftable(self):
+		self.verify_format("sha1", "reftable")
+
+	def test_sha256_reftable(self):
+		self.verify_format("sha256", "reftable")
+
+	def test_reftable_repair_refuses_active_operation(self):
+		repo, _, _ = self.repository("sha256", "reftable")
+		tip = self.git(repo, "rev-parse", "HEAD")
+		self.git(repo, "update-ref", "CHERRY_PICK_HEAD", tip)
+		index = repo / ".git" / "index"
+		corrupt = bytes(index.stat().st_size)
+		index.write_bytes(corrupt)
+		out = self.tool("rs", cwd=repo, answer="y\n", expected=1)
+		self.assertIn("unfinished Git operation", out)
+		self.assertEqual(index.read_bytes(), corrupt)
+		self.assertEqual(self.git(repo, "rev-parse", "CHERRY_PICK_HEAD"), tip)
+		self.assertFalse(list(repo.parent.glob(".gman-git-backup-*")))
+
+	def test_reftable_repair_refuses_corrupt_table(self):
+		repo, _, _ = self.repository("sha1", "reftable")
+		table = next((repo / ".git" / "reftable").glob("*.ref"))
+		table.chmod(0o600)
+		corrupt = bytes(table.stat().st_size)
+		table.write_bytes(corrupt)
+		index = repo / ".git" / "index"
+		index_bytes = bytes(index.stat().st_size)
+		index.write_bytes(index_bytes)
+		out = self.tool("rs", cwd=repo, answer="y\n", expected=1)
+		self.assertIn("automatic reference repair is not supported", out)
+		self.assertEqual(table.read_bytes(), corrupt)
+		self.assertEqual(index.read_bytes(), index_bytes)
+		self.assertFalse(list(repo.parent.glob(".gman-git-backup-*")))
+
+	def test_sha256_files_repair_zero_references(self):
+		repo, _, _ = self.repository("sha256", "files")
+		tip = self.git(repo, "rev-parse", "HEAD")
+		self.git(repo, "reset", "--hard", tip)
+		directory = repo / ".git"
+		for name in ("index", "ORIG_HEAD", "refs/heads/main"):
+			path = directory / name
+			path.write_bytes(bytes(path.stat().st_size))
+		(repo / "tracked").write_text("keep")
+		out = self.tool("rs", cwd=repo, answer="y\nn\n")
+		self.assertIn("Git metadata repaired; working files untouched", out)
+		self.assertEqual(self.git(repo, "rev-parse", "HEAD"), tip)
+		self.assertEqual(self.git(repo, "rev-parse", "ORIG_HEAD"), tip)
+		self.assertEqual((repo / "tracked").read_text(), "keep")
+		self.git(repo, "fsck", "--full")
+
+	def test_reftable_logical_operation_change_aborts_reset(self):
+		import threading
+		repo, _, _ = self.repository("sha256", "reftable")
+		first = self.git(repo, "rev-parse", "HEAD")
+		self.git(repo, "commit", "--allow-empty", "-m", "New commit")
+		second = self.git(repo, "rev-parse", "HEAD")
+		self.git(repo, "update-ref", "CHERRY_PICK_HEAD", first)
+		proc = subprocess.Popen(
+			["bash", str(ROOT / "gman"), "--reset"], cwd=repo, env=self.env,
+			stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.STDOUT
+		)
+		data = bytearray()
+		prompt = threading.Event()
+		def read_output():
+			while True:
+				chunk = proc.stdout.read(1)
+				if not chunk:
+					break
+				data.extend(chunk)
+				if data.endswith(b"Reset repositories? [y/n]: "):
+					prompt.set()
+
+		reader = threading.Thread(target=read_output, daemon=True)
+		reader.start()
+		try:
+			self.assertTrue(prompt.wait(10), "Reset prompt never appeared")
+			self.git(repo, "update-ref", "CHERRY_PICK_HEAD", second, first)
+			proc.stdin.write(b"y\n")
+			proc.stdin.flush()
+			proc.stdin.close()
+			self.assertEqual(proc.wait(timeout=10), 1)
+			reader.join(timeout=5)
+			self.assertIn(b"Reset plan changed", data)
+			self.assertEqual(self.git(repo, "rev-parse", "HEAD"), second)
+			self.assertEqual(self.git(repo, "rev-parse", "CHERRY_PICK_HEAD"), second)
+		finally:
+			if proc.poll() is None:
+				proc.kill()
+				proc.wait()
+			reader.join(timeout=5)
+			proc.stdout.close()
+			if not proc.stdin.closed:
+				proc.stdin.close()
+			self.command_log.append("Interactive reset output:\n" + data.decode("utf-8", errors="replace"))
+
+	def test_reftable_corrupt_header_blocks_fetch_and_reset(self):
+		repo, _, _ = self.repository("sha1", "reftable")
+		table = next((repo / ".git" / "reftable").glob("*.ref"))
+		table.chmod(0o600)
+		original = table.read_bytes()
+		corrupt = bytes(4) + original[4:]
+		table.write_bytes(corrupt)
+		# Git 2.56 can report empty status and refs on a damaged table.
+		# GMan must never interpret that as authorization to fetch/reset.
+		index = (repo / ".git" / "index").read_bytes()
+		for action in ("st", "rs"):
+			out = self.tool(action, cwd=repo, answer="y\n", expected=1)
+			self.assertNotIn("Fetching from remote", out)
+			self.assertNotIn("Reset repositories?", out)
+			self.assertEqual(table.read_bytes(), corrupt)
+			self.assertEqual((repo / ".git" / "index").read_bytes(), index)
+			self.assertEqual((repo / "tracked").read_text(), "initial")
+		self.assertFalse(list(repo.parent.glob(".gman-git-backup-*")))
+
+
 if __name__ == "__main__":
 	suite = unittest.TestSuite()
 	loader = unittest.TestLoader()
-	for group in (SharedCommandTests, SharedTests, StatusTests, ResetTests, FailureTests, CacheTests):
+	for group in (SharedCommandTests, SharedTests, StatusTests, ResetTests, FailureTests, CacheTests, FormatTests):
 		suite.addTests(loader.loadTestsFromTestCase(group))
 	sys.exit(0 if CompactRunner().run(suite).wasSuccessful() else 1)
