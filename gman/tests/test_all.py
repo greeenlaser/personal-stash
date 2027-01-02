@@ -181,7 +181,7 @@ class CommandFixture(unittest.TestCase):
 
 	def tool(self, name, cwd=None, answer=None, expected=0, launcher="bash", verbose=False, fresh=True):
 		# Legacy behavior tests require a new upstream fetch each invocation.
-		# Cache tests explicitly opt into the actual 60-second reuse window.
+		# Cache tests explicitly opt into the actual five-minute reuse window.
 		if fresh:
 			for record in Path(self.env["GMAN_CACHE_DIR"]).glob("*.json"):
 				record.unlink()
@@ -391,7 +391,7 @@ class SharedCommandTests(CommandFixture):
 				self.assertNotIn("--up,", out)
 				for flag in ("--status", "--st", "--reset", "--rs", "--clear-cache", "--cc", "--v"):
 					self.assertIn(flag, out)
-				for term in ("Git Manager", "five directory levels", "60-second", "120 seconds", "staged (index)",
+				for term in ("Git Manager", "five directory levels", "5-minute", "60 seconds", "staged (index)",
 					"M  Modified", "A  Added", "D  Deleted", "R  Renamed", "C  Copied",
 					"T  Type changed", "U  Unmerged", "?? Untracked", "UU = merge conflict",
 					"confirmation", "stashes", "ahead / behind", "diverged"):
@@ -957,6 +957,78 @@ class ResetTests(GitFixture):
 				proc.stdin.close()
 			self.command_log.append("Interactive reset output:\n" + data.decode("utf-8", errors="replace"))
 
+	def test_one_hard_reset_with_incoming_changes(self):
+		(self.repo / "base").write_text("dirty")
+		self.advance_remote("main", "incoming")
+		before = self.git(self.repo, "reflog", "show", "--format=%gs").splitlines()
+		out = self.tool("reset", answer="y\n")
+		after = self.git(self.repo, "reflog", "show", "--format=%gs").splitlines()
+		self.assertEqual(len(after), len(before) + 1)
+		self.assertTrue(after[0].startswith("reset: moving to "))
+		self.assertIn("Reset working tree and * main", out)
+		self.assertEqual((self.repo / "base").read_text(), "initial")
+		self.assertTrue((self.repo / "incoming").exists())
+
+	def test_same_status_content_changes_aborted(self):
+		import threading
+		for kind in ("tracked", "staged", "untracked"):
+			with self.subTest(kind=kind):
+				self.git(self.repo, "reset", "--hard", "HEAD")
+				self.git(self.repo, "clean", "-fd")
+				path = self.repo / ("new file" if kind == "untracked" else "base")
+				path.write_text("first")
+				if kind == "staged":
+					self.git(self.repo, "add", "base")
+				proc = subprocess.Popen(["bash", str(ROOT / "gman"), "--rs"], cwd=self.scan, env=self.env,
+					stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
+				data = bytearray()
+				prompt = threading.Event()
+				def read_output():
+					while True:
+						chunk = proc.stdout.read(1)
+						if not chunk:
+							break
+						data.extend(chunk)
+						if data.endswith(b"Reset repositories? [y/n]: "):
+							prompt.set()
+				reader = threading.Thread(target=read_output, daemon=True)
+				reader.start()
+				try:
+					self.assertTrue(prompt.wait(10))
+					status_before = self.git(self.repo, "status", "--porcelain")
+					path.write_text("other")
+					if kind == "staged":
+						self.git(self.repo, "add", "base")
+					self.assertEqual(status_before, self.git(self.repo, "status", "--porcelain"))
+					before = self.local_state()
+					proc.stdin.write(b"y\n")
+					proc.stdin.flush()
+					proc.stdin.close()
+					self.assertEqual(proc.wait(timeout=10), 1)
+					reader.join(timeout=5)
+					self.assertIn(b"Reset plan changed", data)
+					self.assertEqual(before, self.local_state())
+				finally:
+					if proc.poll() is None:
+						proc.kill()
+						proc.wait()
+					reader.join(timeout=5)
+					proc.stdout.close()
+					if not proc.stdin.closed:
+						proc.stdin.close()
+					self.command_log.append("Interactive reset output:\n" + data.decode("utf-8", errors="replace"))
+
+	def test_new_untracked_file_during_reset_preserved(self):
+		(self.repo / "base").write_text("dirty")
+		(self.repo / "approved").write_text("delete only if safe")
+		hook = self.repo / ".git" / "hooks" / "post-index-change"
+		hook.write_text("#!/bin/sh\nprintf late > late-file\n")
+		hook.chmod(0o755)
+		out = self.tool("reset", answer="y\n", expected=1)
+		self.assertIn("Untracked files changed during reset; cleanup skipped", out)
+		self.assertEqual((self.repo / "late-file").read_text(), "late")
+		self.assertEqual((self.repo / "approved").read_text(), "delete only if safe")
+
 
 
 
@@ -1059,6 +1131,41 @@ class FailureTests(GitFixture):
 				self.assertNotIn("Reset repositories?", out)
 				self.assertFalse(Path(self.env["GMAN_CACHE_DIR"]).exists())
 
+	def test_corrupt_index_detected_before_fetch(self):
+		index = self.repo / ".git" / "index"
+		index.write_bytes(bytes(index.stat().st_size))
+		before = self.snapshot()
+		self.advance_remote("main", "incoming")
+		for action in ("status", "reset"):
+			out = self.tool(action, answer="y\n", expected=1)
+			self.assertIn("Cannot read Git index", out)
+			self.assertIn("bad signature", out)
+			self.assertNotIn("Fetching from remote", out)
+			self.assertNotIn("Reset repositories?", out)
+			self.assertEqual(before, self.snapshot())
+
+	def test_zero_filled_branch_detected_before_fetch(self):
+		ref = self.repo / ".git" / "refs" / "heads" / "main"
+		if not ref.exists():
+			self.git(self.repo, "update-ref", "refs/heads/main", "HEAD")
+		ref.write_bytes(bytes(41))
+		before = self.snapshot()
+		for action in ("status", "reset"):
+			out = self.tool(action, answer="y\n", expected=1)
+			self.assertIn("HEAD does not reference a valid commit", out)
+			self.assertNotIn("Fetching from remote", out)
+			self.assertEqual(before, self.snapshot())
+
+	def test_fetch_preserves_index_fetch_head_and_local_refs(self):
+		index = self.repo / ".git" / "index"
+		fetch_head = self.repo / ".git" / "FETCH_HEAD"
+		fetch_head.write_bytes(b"preserve existing fetch metadata\n")
+		before = index.read_bytes(), fetch_head.read_bytes(), self.local_state()
+		self.advance_remote("main", "incoming")
+		out = self.tool("st", fresh=False)
+		self.assertIn("[CHANGED] Remote refs", out)
+		self.assertEqual(before, (index.read_bytes(), fetch_head.read_bytes(), self.local_state()))
+
 
 
 class CacheTests(GitFixture):
@@ -1070,7 +1177,7 @@ class CacheTests(GitFixture):
 		self.assertEqual(len(paths), 1)
 		return paths[0]
 
-	def expire(self, record, age=61):
+	def expire(self, record, age=301):
 		data = json.loads(record.read_text())
 		data["fetched_at"] = time.time() - age
 		record.write_text(json.dumps(data))
@@ -1081,12 +1188,11 @@ class CacheTests(GitFixture):
 		out = self.tool("status", fresh=False)
 		self.assertIn("[INFO] Fetching from remote", out)
 		self.assertIn("[CHANGED] Remote refs", out)
-		self.assertNotIn("Using cached remote refs", out)
 		self.assertIn("(1 behind)", out)
 		self.assertEqual(before, self.local_state())
 		record = self.record()
 		metadata = json.loads(record.read_text())
-		self.assertEqual(metadata["ttl_seconds"], 60)
+		self.assertEqual(metadata["ttl_seconds"], 300)
 		self.assertIn("repository", metadata)
 		self.assertEqual(len(metadata["remote_refs_sha256"]), 64)
 		original_record = record.read_bytes()
@@ -1095,35 +1201,28 @@ class CacheTests(GitFixture):
 		before = self.local_state()
 		out = self.tool("st", fresh=False)
 		self.assertIn("[INFO] Using cached remote refs", out)
-		self.assertNotIn("Fetching from remote", out)
 		self.assertIn(" M base", out)
 		self.assertEqual(before, self.local_state())
+		self.assertEqual(record.read_bytes(), original_record)
 		out = self.tool("reset", answer="n\n", fresh=False)
-		self.assertIn("[INFO] Using cached remote refs", out)
-		self.assertNotIn("Fetching from remote", out)
-		self.assertIn(" M base", out)
+		self.assertIn("[INFO] Fetching from remote", out)
+		self.assertNotIn("Using cached remote refs", out)
+		self.assertIn("(2 behind)", out)
 		self.assertIn("[CANCELLED]", out)
 		self.assertEqual(before, self.local_state())
-		self.assertEqual(record.read_bytes(), original_record)
+		self.assertNotEqual(record.read_bytes(), original_record)
 		self.git(self.repo, "restore", "base")
 		out = self.tool("rs", answer="y\n", fresh=False)
-		self.assertIn("[INFO] Using cached remote refs", out)
-		self.assertNotIn("Fetching from remote", out)
+		self.assertIn("[INFO] Fetching from remote", out)
 		self.assertTrue((self.repo / "first").is_file())
-		self.assertFalse((self.repo / "second").exists())
-		self.assertEqual(record.read_bytes(), original_record)
+		self.assertTrue((self.repo / "second").is_file())
 		self.expire(record, age=30)
 		self.assertIn("[INFO] Using cached remote refs", self.tool("st", fresh=False))
 		self.expire(record)
 		out = self.tool("status", fresh=False)
 		self.assertIn("[INFO] Fetching from remote", out)
-		self.assertIn("[CHANGED] Remote refs", out)
-		self.assertIn("(1 behind)", out)
+		self.assertIn("[UNCHANGED] Remote refs", out)
 		self.assertGreater(json.loads(record.read_text())["fetched_at"], metadata["fetched_at"])
-		out = self.tool("rs", answer="y\n", fresh=False)
-		self.assertIn("[INFO] Using cached remote refs", out)
-		self.assertNotIn("Fetching from remote", out)
-		self.assertTrue((self.repo / "second").is_file())
 
 	def test_cache_invalidated_by_ref_and_config_changes(self):
 		self.tool("status", fresh=False)
@@ -1243,7 +1342,8 @@ class CacheTests(GitFixture):
 		self.assertEqual(out.count("[INFO] Using cached remote refs"), 1)
 		self.assertEqual(len(self.records()), 2)
 		out = self.tool("reset", answer="y\n", fresh=False)
-		self.assertEqual(out.count("[INFO] Using cached remote refs"), 2)
+		self.assertEqual(out.count("[INFO] Fetching from remote"), 2)
+		self.assertNotIn("Using cached remote refs", out)
 		self.assertIn("Repositories processed: 3", out)
 		self.assertEqual(len(self.records()), 2)
 

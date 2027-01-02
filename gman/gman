@@ -32,6 +32,7 @@ import hashlib
 import json
 import os
 import shutil
+import stat
 import subprocess
 import sys
 import tempfile
@@ -58,20 +59,24 @@ def log(label, message):
 
 
 def git(repo, *args, read_only=True, timeout=None):
-	env = dict(os.environ, LC_ALL="C")
+	env = dict(os.environ, LC_ALL="C", GIT_OPTIONAL_LOCKS="0", GIT_TERMINAL_PROMPT="0")
 	# Resolve each discovered repository, not a caller's exported Git paths.
 	for key in ("GIT_DIR", "GIT_WORK_TREE", "GIT_COMMON_DIR", "GIT_INDEX_FILE", "GIT_OBJECT_DIRECTORY", "GIT_ALTERNATE_OBJECT_DIRECTORIES", "GIT_PREFIX", "GIT_NAMESPACE"):
 		env.pop(key, None)
 	if read_only:
 		env["GIT_NO_LAZY_FETCH"] = "1"
-	options = ["--no-optional-locks"] if read_only else []
+	options = ["--no-optional-locks", "-c", "core.fsmonitor=false"]
+	if not read_only:
+		# Harden Git's actual metadata writes, not the working-tree reads.
+		# Pass per-command settings; never rewrite repository/global config.
+		options += ["-c", "core.fsync=committed,index,reference", "-c", "core.fsyncMethod=fsync"]
 	try:
 		return subprocess.run(
 			["git", *options, "-c", "color.ui=false", "-c", "submodule.recurse=false", "-C", repo, *args],
 			env=env,
 			capture_output=True,
 			encoding="utf-8",
-			errors="replace",
+			errors="surrogateescape",
 			timeout=timeout
 		)
 	except FileNotFoundError as error:
@@ -164,6 +169,10 @@ def validate_repository(repo):
 	if not os.path.samefile(repo, top.rstrip("\r\n")):
 		raise RuntimeError("Repository path mismatch")
 	checked(repo, "HEAD does not reference a valid commit (empty or damaged repository)", "rev-parse", "--verify", "HEAD^{commit}")
+	# Parse the index before even refreshing upstream refs. This does not
+	# scan the working tree or run a costly full object database fsck.
+	checked(repo, "Cannot read Git index (repository may be damaged)", "ls-files", "--stage", "--", ".git")
+	ref_state(repo)
 
 
 def current_branch(repo):
@@ -267,7 +276,7 @@ def parse_args():
 		description="GMan (Git Manager) manages the enclosing Git repository and recursively scans the current directory up to five directory levels deep.",
 		epilog=(
 			"Upstream checks:\n"
-			f"  Repository actions share a 5-minute fetch cache; fetch timeout is {FETCH_TIMEOUT} seconds.\n"
+			f"  Status uses a 5-minute fetch cache; resets fetch fresh refs; fetch timeout is {FETCH_TIMEOUT} seconds.\n"
 			"  Local changes are always checked fresh.\n"
 			"  Remote refs are refreshed when the cache is stale. No action pushes to a remote.\n"
 			"  Failed fetches block resets; status still shows local changes.\n\n"
@@ -447,14 +456,15 @@ def save_fetch_cache(path, group, config, refs):
 				pass
 
 
-def fetch_remotes(repo, verbose):
-	if not checked(repo, "Cannot list remotes", "remote").strip():
+def fetch_remotes(repo, verbose, force=False):
+	remotes = checked(repo, "Cannot list remotes", "remote").splitlines()
+	if not remotes:
 		log("INFO", "No remotes configured")
 		return
 	config = fetch_config(repo)
 	before = remote_state(repo)
 	path, group = fetch_cache_path(repo)
-	if cache_matches(path, group, config, before):
+	if not force and cache_matches(path, group, config, before):
 		log("INFO", "Using cached remote refs")
 		return
 
@@ -464,16 +474,30 @@ def fetch_remotes(repo, verbose):
 	except OSError:
 		pass
 	log("INFO", "Fetching from remote")
-	result = git(repo, "fetch", "--all", "--prune", "--no-prune-tags", "--no-recurse-submodules",
-		read_only=False, timeout=FETCH_TIMEOUT)
-	if result.returncode:
-		raise GitError("Fetch failed", result)
+	# Git permits atomic fetches for one remote at a time. Preserve
+	# fetch --all's skipFetchAll behavior while avoiding partial ref updates
+	# inside each remote. Cache a result only when every fetch succeeds.
+	for remote in remotes:
+		skip = git(repo, "config", "--bool", "--get", f"remote.{remote}.skipFetchAll")
+		if skip.returncode == 1:
+			skip = git(repo, "config", "--bool", "--get", f"remote.{remote}.skipDefaultUpdate")
+		if skip.returncode not in (0, 1):
+			raise GitError("Cannot inspect remote fetch configuration", skip)
+		if skip.returncode == 0 and skip.stdout.strip() == "true":
+			continue
+		result = git(repo, "fetch", "--atomic", "--no-write-fetch-head", "--no-auto-maintenance", "--no-write-commit-graph",
+			"--prune", "--no-prune-tags", "--no-recurse-submodules", "--", remote,
+			read_only=False, timeout=FETCH_TIMEOUT)
+		if result.returncode:
+			raise GitError("Fetch failed", result)
+		if verbose:
+			details(result)
 	after = remote_state(repo)
 	log("CHANGED" if before != after else "UNCHANGED", "Remote refs")
-	if verbose:
-		details(result)
 	# If configuration changed during fetch, do not cache that result.
-	if config == fetch_config(repo) and not save_fetch_cache(path, group, config, after):
+	if config != fetch_config(repo):
+		raise RuntimeError("Fetch configuration changed during refresh; rerun GMan.")
+	if not save_fetch_cache(path, group, config, after):
 		log("WARNING", "Fetch cache could not be saved; future checks will fetch again.")
 
 
@@ -543,7 +567,7 @@ def status_repo(repo, verbose):
 	failed = False
 	try:
 		fetch_remotes(repo, verbose)
-	except GitError as error:
+	except (OSError, RuntimeError, ValueError) as error:
 		report_error(error)
 		log("WARNING", "Upstream refs may be stale; showing local status.")
 		failed = True
@@ -617,6 +641,67 @@ def cleanup_preview(repo):
 	return tuple(line for line in output.splitlines() if line.startswith("Would remove "))
 
 
+def file_revision(repo, name):
+	# Hash only files already identified as changed or eligible for deletion.
+	# Ignore symlink targets and never descend into another Git worktree.
+	root = Path(repo).resolve()
+	path = root / name.rstrip("/")
+	if path.parent.resolve() != path.parent:
+		raise RuntimeError(f"Cannot inspect path through a redirected directory: {name}")
+	try:
+		before = path.lstat()
+	except FileNotFoundError:
+		return None
+	def identity(info):
+		return (info.st_dev, info.st_ino, info.st_mode, info.st_size, info.st_mtime_ns)
+	if stat.S_ISLNK(before.st_mode):
+		value = os.readlink(path)
+	elif stat.S_ISREG(before.st_mode):
+		with path.open("rb") as file:
+			if identity(os.fstat(file.fileno())) != identity(before):
+				raise RuntimeError(f"File changed during inspection: {name}")
+			value = hashlib.file_digest(file, "sha256").hexdigest()
+	elif stat.S_ISDIR(before.st_mode):
+		# Git reports nested repositories/submodules as directories. GMan
+		# does not recurse into them during a parent reset or clean.
+		return ("directory", before.st_dev, before.st_ino)
+	else:
+		raise RuntimeError(f"Cannot safely inspect special file: {name}")
+	if identity(path.lstat()) != identity(before):
+		raise RuntimeError(f"File changed during inspection: {name}")
+	return (identity(before), value)
+
+
+def changed_revisions(repo):
+	# NUL-terminated porcelain preserves spaces, tabs, quotes and rename
+	# source paths. Human-readable status remains separate from safety data.
+	entries = checked(repo, "Cannot inspect tracked paths", "status", "--porcelain=v1", "-z",
+		"--untracked-files=no", "--ignore-submodules=dirty").split("\0")
+	paths = set()
+	i = 0
+	while i < len(entries) and entries[i]:
+		entry = entries[i]
+		if len(entry) < 4 or entry[2] != " ":
+			raise RuntimeError("Cannot interpret Git status paths")
+		paths.add(entry[3:])
+		i += 1
+		if "R" in entry[:2] or "C" in entry[:2]:
+			if i >= len(entries) or not entries[i]:
+				raise RuntimeError("Cannot interpret Git rename paths")
+			paths.add(entries[i])
+			i += 1
+	return {name: file_revision(repo, name) for name in sorted(paths)}
+
+
+def index_revision(repo):
+	return digest(checked(repo, "Cannot inspect staged changes", "ls-files", "--stage", "-z"))
+
+
+def untracked_revisions(repo):
+	paths = checked(repo, "Cannot inspect untracked paths", "ls-files", "--others", "--exclude-standard", "-z").split("\0")
+	return {name: file_revision(repo, name) for name in paths if name}
+
+
 def ignored_conflicts(repo, target):
 	ignored = checked(repo, "Cannot inspect ignored files", "ls-files",
 		"--others", "--ignored", "--exclude-standard", "--directory", "-z")
@@ -675,17 +760,23 @@ def inspect_repo(repo, primary, scanned, report=True):
 
 	creates = tracking_candidates(repo, local_branches, remote_branches, report) if primary else []
 	active_target = next((target for branch, _, target, *_ in resets if branch == original), None)
-	ignored = bool((status or operations) and ignored_conflicts(repo, "HEAD"))
-	if active_target and not ignored:
-		ignored = ignored_conflicts(repo, active_target)
+	# Only one hard reset is needed. Inspect the target actually used.
+	ignored = bool((active_target or status or operations) and ignored_conflicts(repo, active_target or "HEAD"))
+	changed = changed_revisions(repo) if status else {}
+	index = index_revision(repo) if status or operations else None
+	untracked_state = untracked_revisions(repo) if untracked or active_target or status or operations else {}
 	return {
 		"original": original,
 		"original_commit": original_commit,
 		"refs": ref_state(repo),
+		"fetch_config": fetch_config(repo),
 		"branches": local_branches,
 		"owners": owners,
 		"operations": operations,
 		"status": status,
+		"changed": changed,
+		"index": index,
+		"untracked_state": untracked_state,
 		"stashes": stashes,
 		"untracked": untracked,
 		"resets": resets,
@@ -721,22 +812,33 @@ def apply_reset(repo, verbose, plan):
 		raise RuntimeError("Current branch changed; reset aborted")
 	status = checked(repo, "Cannot inspect tracked changes", "status",
 		"--porcelain", "--untracked-files=no", "--ignore-submodules=dirty")
-	if status != plan["status"] or operation_state(repo) != plan["operations"] or cleanup_preview(repo) != plan["untracked"]:
+	if (status != plan["status"] or operation_state(repo) != plan["operations"] or cleanup_preview(repo) != plan["untracked"]
+		or (plan["changed"] and changed_revisions(repo) != plan["changed"])
+		or (plan["index"] is not None and index_revision(repo) != plan["index"])
+		or ((plan["untracked"] or plan["status"] or plan["operations"] or any(branch == original for branch, *_ in plan["resets"]))
+			and untracked_revisions(repo) != plan["untracked_state"])):
 		raise RuntimeError("Working tree changed; reset aborted")
 	for branch, _, _, _, _, old in plan["resets"]:
 		if checked(repo, f"Cannot resolve {short(branch)}", "rev-parse", "--verify", f"{branch}^{{commit}}").strip() != old:
 			raise RuntimeError(f"{short(branch)} changed; reset aborted")
+	if fetch_config(repo) != plan["fetch_config"]:
+		raise RuntimeError("Fetch configuration changed; reset aborted")
 	if plan["stashes"] and stash_list(repo) != plan["stashes"]:
 		raise RuntimeError("Stashes changed; reset aborted")
-	if plan["status"] or plan["operations"]:
+	active_target = next((target for branch, _, target, *_ in plan["resets"] if branch == original), None)
+	if (active_target or status or plan["operations"]) and ignored_conflicts(repo, active_target or "HEAD") != plan["ignored"]:
+		raise RuntimeError("Ignored-file collision state changed; reset aborted")
+	if (plan["status"] or plan["operations"]) and active_target is None:
 		if not run(repo, verbose, "Reset working tree", "Cannot reset working tree",
 			"reset", "--hard", "--no-recurse-submodules", "HEAD"):
 			return FAILED
 
 	failed = False
 	active_reset = False
-	for branch, upstream, target, _, _, old in plan["resets"]:
+	for branch, upstream, target, _, _, old in sorted(plan["resets"], key=lambda item: item[0] != original):
 		name = f"{branch_name(branch, original)} -> {short(upstream)}"
+		if checked(repo, f"Cannot resolve {short(upstream)}", "rev-parse", "--verify", f"{upstream}^{{commit}}").strip() != target:
+			raise RuntimeError(f"{short(upstream)} changed; reset aborted")
 		if checked(repo, f"Cannot resolve {short(branch)}", "rev-parse", "--verify", f"{branch}^{{commit}}").strip() != old:
 			log("ERROR", f"{short(branch)} changed; reset aborted")
 			failed = True
@@ -748,8 +850,11 @@ def apply_reset(repo, verbose, plan):
 			args = ("reset", "--hard", "--no-recurse-submodules", target)
 		else:
 			args = ("branch", "--force", "--", short(branch), target)
-		if not run(repo, verbose, f"Reset {name}", f"Cannot reset {name}", *args):
-			failed = True
+		label = f"Reset {name}"
+		if branch == original and (plan["status"] or plan["operations"]):
+			label = f"Reset working tree and {name}"
+		if not run(repo, verbose, label, f"Cannot reset {name}", *args):
+			return FAILED
 	if failed:
 		return FAILED
 	for name, upstream in plan["creates"]:
@@ -766,6 +871,17 @@ def apply_reset(repo, verbose, plan):
 			"stash", "clear"):
 			return FAILED
 	if plan["untracked"] or plan["status"] or plan["operations"] or active_reset:
+		current = untracked_revisions(repo)
+		if any(name not in plan["untracked_state"] or revision != plan["untracked_state"][name] for name, revision in current.items()):
+			raise RuntimeError("Untracked files changed during reset; cleanup skipped. Review remaining files.")
+		# A reset can turn an untracked collision into a tracked file. Only
+		# remaining previously approved entries may be cleaned. Refuse any
+		# newly visible directory, including empty directories.
+		remaining = cleanup_preview(repo)
+		if any(line not in plan["untracked"] for line in remaining):
+			raise RuntimeError("Untracked cleanup scope changed; cleanup skipped. Review remaining files.")
+		if not remaining:
+			return PROCESSED
 		clean = git(repo, "clean", "-fd", read_only=False)
 		if clean.returncode:
 			raise GitError("Untracked file cleanup failed", clean)
@@ -816,7 +932,7 @@ def reset_repositories(repositories, scan_errors, verbose):
 			continue
 		try:
 			if primary:
-				fetch_remotes(repo, verbose)
+				fetch_remotes(repo, verbose, force=True)
 				groups.add(group)
 			plan = inspect_repo(repo, primary, scanned)
 			show_plan(plan)
@@ -866,13 +982,27 @@ def reset_repositories(repositories, scan_errors, verbose):
 			counts[SKIPPED] += len(plans) - 1
 			return summary(counts, scan_errors)
 
-	for repo, _, plan in plans:
+	for index, (repo, _, plan) in enumerate(plans):
 		print(f"=== {repo} ===", flush=True)
 		try:
-			counts[apply_reset(repo, verbose, plan)] += 1
+			result = apply_reset(repo, verbose, plan)
+			if result == PROCESSED:
+				validate_repository(repo)
+				for branch, _, target, *_ in plan["resets"]:
+					if checked(repo, "Cannot verify reset branch", "rev-parse", "--verify", f"{branch}^{{commit}}").strip() != target:
+						raise RuntimeError(f"{short(branch)} changed before reset verification finished")
+				if checked(repo, "Cannot verify reset result", "status", "--porcelain=v1", "--untracked-files=no", "--ignore-submodules=dirty"):
+					if plan["status"] or plan["operations"] or any(branch == plan["original"] for branch, *_ in plan["resets"]):
+						raise RuntimeError("Tracked changes remain after reset; review repository state")
 		except (OSError, RuntimeError, ValueError) as error:
 			report_error(error)
-			counts[FAILED] += 1
+			result = FAILED
+		counts[result] += 1
+		if result == FAILED:
+			remaining = len(plans) - index - 1
+			counts[SKIPPED] += remaining
+			log("ERROR", "Reset stopped; review repository state before retrying.")
+			break
 	return summary(counts, scan_errors)
 
 
