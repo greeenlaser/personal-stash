@@ -1226,7 +1226,11 @@ class FailureTests(GitFixture):
 		gitdir = self.repo / ".git"
 		self.commit(self.repo, "new-content", "unique blob content")
 		blob = self.git(self.repo, "rev-parse", "HEAD:new-content")
-		(gitdir / "objects" / blob[:2] / blob[2:]).unlink()
+		missing_object = gitdir / "objects" / blob[:2] / blob[2:]
+		# Git writes loose objects read-only on Windows. The disposable
+		# fixture must explicitly permit deletion to simulate corruption.
+		missing_object.chmod(0o600)
+		missing_object.unlink()
 		(gitdir / "index").write_bytes(bytes((gitdir / "index").stat().st_size))
 		before = self.snapshot()
 		out = self.tool("rs", answer="y\n", expected=1)
